@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Lokale cache, logs en backups
+.cache/
+hub-log.txt
+*.bak-*

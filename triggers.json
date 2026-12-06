@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "rules": [
+    {
+      "event": "btn:⌂",
+      "sound": "🔔 Piep (ingebouwd)",
+      "rumble": true
+    },
+    {
+      "event": "connect",
+      "sound": "🔔 Piep (ingebouwd)",
+      "rumble": true
+    }
+  ]
+}
