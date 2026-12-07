@@ -28,12 +28,13 @@ AUDIO_EXT = {".wav", ".aif", ".aiff", ".aifc", ".mp3", ".m4a", ".aac", ".caf",
 VIDEO_EXT = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
 MEDIA_EXT = AUDIO_EXT | VIDEO_EXT
 
-CODEC_VERSION = 3          # ophogen als omzetten/coderen verandert: cache wordt vernieuwd
+CODEC_VERSION = 4          # ophogen als omzetten/coderen verandert: cache wordt vernieuwd
 
 # Het speakertje speelt vrijwel niets onder ~350 Hz: dat weghalen geeft ruimte aan
 # de rest. Daarna zacht comprimeren, zodat de stillere stukken luider klinken.
 # Let op: te hard comprimeren maakt van alles een "blokgolf" en dat klinkt krakerig.
-HIGHPASS_HZ = 350
+HIGHPASS_HZ = 300
+PRESENCE_HZ, PRESENCE_DB, PRESENCE_Q = 1000, 4.0, 1.0   # lichte boost: daar is hij het luidst
 COMP_THRESHOLD_DB = -20    # ten opzichte van de piek
 COMP_RATIO = 4
 COMP_ATTACK = 0.003        # s; 0 = direct, maar dat vervormt elke golf (kraak)
@@ -226,6 +227,25 @@ def highpass(x, rate, freq=HIGHPASS_HZ):
     return x
 
 
+def peaking(x, rate, freq=PRESENCE_HZ, db=PRESENCE_DB, q=PRESENCE_Q):
+    """Piek-EQ (RBJ-biquad): `db` erbij rond `freq`. Bij een lage samplerate
+    schuift de piek mee omlaag (max 40% van de samplerate)."""
+    freq = min(freq, 0.4 * rate)
+    a = 10 ** (db / 40)
+    w0 = 2 * math.pi * freq / rate
+    cw, alpha = math.cos(w0), math.sin(w0) / (2 * q)
+    a0 = 1 + alpha / a
+    b0, b1, b2 = (1 + alpha * a) / a0, -2 * cw / a0, (1 - alpha * a) / a0
+    a1, a2 = -2 * cw / a0, (1 - alpha / a) / a0
+    x1 = x2 = y1 = y2 = 0.0
+    out = []
+    for s in x:
+        y = b0 * s + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2, x1, y2, y1 = x1, s, y1, y
+        out.append(y)
+    return out
+
+
 def compress(x, rate):
     """Compressor: boven de drempel wordt het niveau COMP_RATIO keer zo klein.
     Werkt vooruitkijkend: de versterking zakt al in vóór een piek en verandert
@@ -251,8 +271,9 @@ def compress(x, rate):
 
 
 def speaker_ready(samples, rate):
-    """Klaarmaken voor het speakertje: bas eruit, comprimeren, zo luid mogelijk."""
-    x = compress(highpass(samples, rate), rate)
+    """Klaarmaken voor het speakertje: bas eruit, middentonen iets erbij,
+    comprimeren, zo luid mogelijk."""
+    x = compress(peaking(highpass(samples, rate), rate), rate)
     peak = max((abs(s) for s in x), default=0)
     gain = PEAK / peak if peak else 0
     return [int(round(s * gain)) for s in x]

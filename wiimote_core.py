@@ -16,6 +16,24 @@ try:
 except ImportError:
     hid = None
 
+if sys.platform == "win32":                  # Windows slaapt standaard in stappen van
+    try:                                     # ~15 ms; zet de klok op 1 ms
+        import ctypes
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except (OSError, AttributeError):
+        pass
+
+SPIN = 0.002      # s: het laatste stukje wachten we actief, sleep() is te grof
+
+
+def wait_until(deadline):
+    """Wacht tot perf_counter() >= deadline: slapen en dan kort actief wachten."""
+    while True:
+        left = deadline - time.perf_counter()
+        if left <= 0:
+            return
+        time.sleep(left - SPIN if left > SPIN else 0)
+
 NINTENDO_VID = 0x057E
 WIIMOTE_PIDS = (0x0306, 0x0330)          # origineel en Wii Remote Plus
 MAX_PLAYERS = 4
@@ -34,17 +52,20 @@ BUTTONS = {  # naam: (byte, masker)
 #   PCM:   8 bit per sample (signed), 2000 Hz -> 100 pakketjes/s
 #          3/4 kHz (test): 150/200 pakketjes/s. Minder ruis dan ADPCM, maar
 #          oudere Wiimotes en PC-Bluetooth halen dat tempo vaak niet (tikjes).
+# Volume-register: ADPCM gaat tot 0x40. PCM kan tot 0xFF, maar daarboven
+# vervormt het speakertje flink; WiiBrew-voorbeelden gebruiken 0x40-0x60.
+PCM_MAX_VOL = 0x80
 FORMATS = {
     "ADPCM 3 kHz": dict(kind="adpcm", rate=3000, code=0x00,
                         divisor=6_000_000 // 3000, max_vol=0x40),
     "ADPCM 4 kHz": dict(kind="adpcm", rate=4000, code=0x00,
                         divisor=6_000_000 // 4000, max_vol=0x40),
     "PCM 2 kHz": dict(kind="pcm", rate=2000, code=0x40,
-                      divisor=12_000_000 // 2000, max_vol=0xFF),
+                      divisor=12_000_000 // 2000, max_vol=PCM_MAX_VOL),
     "PCM 3 kHz (test)": dict(kind="pcm", rate=3000, code=0x40,
-                             divisor=12_000_000 // 3000, max_vol=0xFF),
+                             divisor=12_000_000 // 3000, max_vol=PCM_MAX_VOL),
     "PCM 4 kHz (test)": dict(kind="pcm", rate=4000, code=0x40,
-                             divisor=12_000_000 // 4000, max_vol=0xFF),
+                             divisor=12_000_000 // 4000, max_vol=PCM_MAX_VOL),
 }
 
 # Events die aan geluid/trillen gekoppeld kunnen worden: sleutel -> naam
@@ -209,6 +230,7 @@ class Wiimote:
         Met track=True wordt bijgehouden waar de ADPCM-decoder uitkomt.
         `stats` houdt bij hoe goed het tempo gehaald wordt (voor het log)."""
         t = time.perf_counter()
+        max_behind = 2 * interval            # verder achter: niet inhalen met een salvo
         for i in range(0, len(data), 20):
             if (my_id is not None and my_id != self.play_id) or not self.alive:
                 break
@@ -221,12 +243,14 @@ class Wiimote:
             if track:
                 self.spk_state = adpcm.advance(self.spk_state, chunk)
             t += interval
-            wait = t - time.perf_counter()
-            if wait > 0:
-                time.sleep(wait)
-            elif wait < -0.25:               # te ver achter: inhalen
+            now = time.perf_counter()
+            if now - t > max_behind:
+                # Te ver achter. Snel achter elkaar inhalen laat de buffer in de
+                # Wiimote overlopen (geweigerde pakketjes = tikken): opnieuw beginnen.
                 stats["resets"] += 1
-                t = time.perf_counter()
+                t = now
+            else:
+                wait_until(t)
 
     def _play(self, my_id, data, fmt, volume):
         with self.spk_lock:
