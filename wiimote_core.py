@@ -10,6 +10,7 @@ import threading
 import time
 
 import wiimote_adpcm as adpcm
+import wiimote_power
 
 try:
     import hid
@@ -52,20 +53,33 @@ EVENTS.update({
     "ir_out": "Sensorbar uit beeld",
     "ext_in": "Extensie ingeplugd",
     "battery_low": "Batterij bijna leeg",
+    "wake": "Wakker geworden",
 })
 
 ACCEL_ZERO = 512          # rustwaarde per as (10-bit)
 SHAKE_LEVEL = 260         # ~2,5 g: daarboven telt het als schudden
 SPEAKER_IDLE_OFF = 10     # s stilte voordat de speaker uitgaat (batterij)
 
+# Wii-gedrag
+SLEEP_DEFAULT = 5         # min zonder invoer -> slaapstand (zoals de Wii); 0 = uit
+MOTION_ACTIVE = 40        # zoveel beweging (per as, 10-bit) telt als 'in gebruik'
+LOW_BATTERY_REPEAT = 600  # s tussen lage-batterijwaarschuwingen
+HOME_HOLD = 1.5           # s Home ingedrukt houden -> batterij op de LEDs
+BATTERY_SHOW = 3.0        # s dat de batterij op de LEDs blijft staan
+
 
 class HidTransport:
     """Wiimote die macOS/Windows/Linux al gekoppeld heeft (via hidapi)."""
 
-    def __init__(self, path):
+    def __init__(self, path, serial=""):
         self.id = path
+        self.address = wiimote_power.parse_address(serial)
         self.dev = hid.device()
         self.dev.open_path(path)
+
+    def disconnect(self):
+        """Bluetooth-verbinding verbreken: de Wiimote gaat dan uit."""
+        return wiimote_power.disconnect(self.address)
 
     def write(self, data):
         self.dev.write(bytes(data) + bytes(22 - len(data)))   # vaste lengte
@@ -84,11 +98,13 @@ class Wiimote:
     close(): HidTransport, of BTLink uit wiimote_bt (verbinden zonder koppelen).
     """
 
-    def __init__(self, link, player, on_event=None):
+    def __init__(self, link, player, on_event=None, sleep_after=0, warn_battery=True):
         self.link = link
         self.path = link.id
         self.player = player
         self.on_event = on_event
+        self.sleep_after = sleep_after        # s zonder invoer -> slaap (0 = uit)
+        self.warn_battery = warn_battery
         self.lock = threading.Lock()
         self.alive = True
         self.rumble = False
@@ -107,6 +123,15 @@ class Wiimote:
         self._ir_visible = False
         self._ir_changed = 0.0
         self._last_shake = 0.0
+        # Wii-gedrag
+        self.leds = PLAYER_LEDS[player]
+        self.sleeping = False                 # lichte slaap: LEDs uit, alleen knoppen
+        self.idle_since = time.time()         # laatste knop of beweging
+        self._rest = None                     # versnelling bij de laatste activiteit
+        self._wake_pending = False
+        self._low_warned = 0.0
+        self._home_down = None
+        self._battery_until = 0.0
         # speaker
         self.spk_lock = threading.Lock()
         self.spk_cfg = None
@@ -135,7 +160,7 @@ class Wiimote:
                     addr & 0xFF, len(values)] + values + [0] * (16 - len(values)))
 
     def _init(self):
-        self._send([0x11, PLAYER_LEDS[self.player]])
+        self._send([0x11, self.leds])
         self._send([0x13, 0x04])
         self._send([0x1A, 0x04])
         self._write_reg(0xB00030, [0x08])
@@ -149,6 +174,111 @@ class Wiimote:
     def request_status(self):
         self.last_status = time.time()
         self._send([0x15, 0x00])
+
+    def set_leds(self, mask):
+        """Speler-LED's: bit 0x10 = LED 1 … 0x80 = LED 4."""
+        self.leds = mask & 0xF0
+        try:
+            self._send([0x11, self.leds], delay=0)
+        except (OSError, ValueError):
+            self.alive = False
+
+    def _mode(self):
+        """Rapportmodus: in slaap alleen knoppen, en alleen bij verandering."""
+        return [0x12, 0x00, 0x30] if self.sleeping else [0x12, 0x04, 0x37]
+
+    # --------------------------------------------------------- Wii-gedrag
+    def _activity(self):
+        self.idle_since = time.time()
+
+    def sleep(self):
+        """Slaaptimer afgelopen: echt uitzetten, of anders lichte slaap.
+
+        Echt uit = Bluetooth-verbinding verbreken (zoals de Wii). Kan dat niet,
+        dan: LEDs, camera en speaker uit en alleen knoppen melden; een knop
+        maakt hem weer wakker."""
+        if self.sleeping or not self.alive:
+            return
+        print(f"· P{self.player}: slaaptimer ({self.sleep_after / 60:g} min) "
+              f"afgelopen", flush=True)
+        self.stop_sound()
+        try:
+            self.rumble = False
+            self.set_leds(0)
+            if self.spk_cfg and self.spk_lock.acquire(timeout=1):
+                try:
+                    self._send([0x14, 0x00])
+                    self.spk_cfg = None
+                finally:
+                    self.spk_lock.release()
+            disconnect = getattr(self.link, "disconnect", None)
+            if disconnect and disconnect():
+                print(f"· P{self.player}: uitgezet (verbinding verbroken)", flush=True)
+                self.alive = False
+                return
+            self.sleeping = True
+            self._send([0x13, 0x00])          # camera uit
+            self._send([0x1A, 0x00])
+            self._send(self._mode())
+            self.ir, self.buttons = [], set()
+            print(f"· P{self.player}: lichte slaap (druk op een knop)", flush=True)
+        except (OSError, ValueError):
+            self.alive = False
+
+    def _wake(self):
+        print(f"· P{self.player}: wakker", flush=True)
+        self.sleeping = False
+        self._activity()
+        self.leds = PLAYER_LEDS[self.player]
+        self._init()                          # LEDs, camera en rapportmodus terug
+        self._emit("wake")
+        self.pulse(0.2)
+
+    def _warn_low_battery(self):
+        """Zoals een lege Wiimote op de Wii: LEDs knipperen en 3x kort trillen."""
+        self._low_warned = time.time()
+
+        def run():
+            leds = self.leds
+            for i in range(6):
+                if not self.alive or self.sleeping:
+                    return
+                self.rumble = i % 2 == 0
+                self.set_leds(0 if i % 2 == 0 else leds)
+                time.sleep(0.18)
+            self.rumble = False
+            self.set_leds(leds)
+        threading.Thread(target=run, daemon=True).start()
+
+    def show_battery(self):
+        """Batterij als 1–4 LEDs tonen (paar seconden), daarna weer de speler-LED."""
+        if self.battery is None:
+            return
+        bars = max(1, min(4, math.ceil(self.battery / 25)))
+        self._battery_until = time.time() + BATTERY_SHOW
+        self.set_leds(sum(0x10 << i for i in range(bars)))
+
+    def _wii_tick(self, now):
+        """Elke leesronde: slaaptimer, batterij-LEDs, lage-batterijwaarschuwing."""
+        if self._wake_pending:
+            self._wake_pending = False
+            self._wake()
+            return
+        if self.sleeping:
+            return
+        if self.sleep_after and now - self.idle_since > self.sleep_after \
+                and not self.playing and not self.rumble:
+            self.sleep()
+            return
+        if self._home_down and now - self._home_down > HOME_HOLD:
+            self._home_down = None
+            self.show_battery()
+        if self._battery_until and now > self._battery_until:
+            self._battery_until = 0.0
+            self.set_leds(PLAYER_LEDS[self.player])
+        if (self.warn_battery and self.battery_low
+                and now - self._low_warned > LOW_BATTERY_REPEAT):
+            self._warn_low_battery()
 
     # -------------------------------------------------------------- trillen
     def set_rumble(self, on):
@@ -286,13 +416,17 @@ class Wiimote:
         try:
             while self.alive:
                 data = self.link.read(22, 100)
+                now = time.time()
                 if data:
-                    self.last_data = time.time()
+                    self.last_data = now
                     self._handle(data)
-                elif time.time() - self.last_data > 3:
+                elif now - self.last_data > (25 if self.sleeping else 3):
                     break                    # niets meer gehoord: weg
-                if time.time() - self.last_status > 20:
+                if now - self.last_status > (10 if self.sleeping else 20):
                     self.request_status()
+                self._wii_tick(now)
+                if not self.alive:
+                    break
                 self._speaker_sleep()
         except (OSError, ValueError):
             pass
@@ -308,6 +442,16 @@ class Wiimote:
         now = time.time()
         if 0x20 <= rid <= 0x37:
             new = {n for n, (i, m) in BUTTONS.items() if d[1 + i] & m}
+            if self.sleeping:
+                if new:
+                    self._wake_pending = True    # wakker maken buiten _handle
+                return
+            if new != self.buttons:
+                self._activity()
+            if "⌂" in new and "⌂" not in self.buttons:
+                self._home_down = now
+            elif "⌂" not in new:
+                self._home_down = None
             for n in new - self.buttons:
                 self._emit(f"btn:{n}")
             self.buttons = new
@@ -321,7 +465,7 @@ class Wiimote:
             self.battery_low, self.extension = low, ext
             self.battery = min(100, round(d[6] / 200 * 100))
             self._status_seen = True
-            self._send([0x12, 0x04, 0x37])    # verplicht na status
+            self._send(self._mode())          # verplicht na status
 
         elif rid == 0x22:                     # bevestiging/foutmelding op een rapport
             if len(d) > 4 and d[3] == 0x18 and d[4]:
@@ -332,6 +476,10 @@ class Wiimote:
             self.accel = ((d[3] << 2) | ((d[1] >> 5) & 3),
                           (d[4] << 2) | ((d[2] >> 4) & 2),
                           (d[5] << 2) | ((d[2] >> 5) & 2))
+            if self._rest is None or max(abs(a - b) for a, b in
+                                         zip(self.accel, self._rest)) > MOTION_ACTIVE:
+                self._rest = self.accel           # opgepakt of bewogen: in gebruik
+                self._activity()
             force = math.sqrt(sum((a - ACCEL_ZERO) ** 2 for a in self.accel))
             if force > SHAKE_LEVEL and now - self._last_shake > 0.7:
                 self._last_shake = now
@@ -368,8 +516,11 @@ class Manager:
     ook Wiimotes zónder koppelen via Bluetooth (wiimote_bt).
     """
 
-    def __init__(self, on_event=None, use_bluetooth=True):
+    def __init__(self, on_event=None, use_bluetooth=True, sleep_minutes=SLEEP_DEFAULT,
+                 warn_battery=True):
         self.on_event = on_event
+        self.sleep_minutes = sleep_minutes
+        self.warn_battery = warn_battery
         self.remotes = {}
         self.running = True
         self._lock = threading.Lock()
@@ -408,7 +559,9 @@ class Manager:
             self._reserved.add(player)
         w = None
         try:
-            w = Wiimote(link, player, self.on_event)
+            w = Wiimote(link, player, self.on_event,
+                        sleep_after=self.sleep_minutes * 60,
+                        warn_battery=self.warn_battery)
         except (OSError, ValueError):
             try:
                 link.close()
@@ -433,7 +586,7 @@ class Manager:
             if d["product_id"] not in WIIMOTE_PIDS or d["path"] in known:
                 continue
             try:
-                link = HidTransport(d["path"])
+                link = HidTransport(d["path"], d.get("serial_number") or "")
             except (OSError, ValueError):
                 continue
             self._add(link)
@@ -447,6 +600,13 @@ class Manager:
         if hid is not None:
             return "druk op 1+2 om te koppelen", False
         return "hidapi ontbreekt – voer uit: pip install hidapi", True
+
+    def set_sleep(self, minutes):
+        """Slaaptimer in minuten (0 = uit), ook voor al verbonden Wiimotes."""
+        self.sleep_minutes = minutes
+        for w in list(self.remotes.values()):
+            w.sleep_after = minutes * 60
+            w.idle_since = time.time()
 
     def connected(self):
         return [w for w in self.remotes.values() if w.alive]

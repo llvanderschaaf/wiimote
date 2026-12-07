@@ -11,3 +11,6 @@ venv/
 .cache/
 hub-log.txt
 *.bak-*
+
+# Eigen instellingen (slaaptimer)
+instellingen.json

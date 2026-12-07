@@ -27,7 +27,7 @@ import zlib
 from tkinter import filedialog
 
 from wiimote_audio import MEDIA_EXT, Library, beep_samples, encode
-from wiimote_core import EVENTS, FORMATS, MAX_PLAYERS, Manager
+from wiimote_core import EVENTS, FORMATS, MAX_PLAYERS, SLEEP_DEFAULT, Manager
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -38,6 +38,8 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SOUND_DIR = os.path.join(APP_DIR, "geluiden")
 CACHE_DIR = os.path.join(APP_DIR, ".cache")
 TRIGGER_FILE = os.path.join(APP_DIR, "triggers.json")
+SETTINGS_FILE = os.path.join(APP_DIR, "instellingen.json")
+SLEEP_CHOICES = {"Uit": 0, "5 min": 5, "10 min": 10, "15 min": 15, "30 min": 30}
 RUIS_DIR = os.path.join(APP_DIR, "beeldmateriaal")   # ruis_100.gif, ruis_150.gif, ...
 RUIS_STEP = 2                                        # elk 2e beeld van de GIF (scheelt geheugen/CPU)
 RUIS_MS = 30 * RUIS_STEP                             # GIF: 30 ms per beeld (zie snij_ruis.py)
@@ -199,6 +201,22 @@ class Triggers:
         return [r for r in self.rules if r["event"] == key] if self.enabled else []
 
 # ---------------------------------------------------------------- GUI-helpers
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings):
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+    except OSError as e:
+        print(f"· instellingen opslaan mislukt: {e}", flush=True)
 
 
 def _arc(cx, cy, r, a0, steps=8):
@@ -811,11 +829,13 @@ class Card:
         if not on and self._layer and self._layer[0] and now_quiet(self):
             return                           # tegel zit onder de ruis: niets te tekenen
         status, color = ("● Verbonden", OK) if on else ("○ Wacht op verbinding…", DIM)
-        if on and w.last_event and time.time() - w.last_event[1] < 1.5:
+        if on and w.sleeping:
+            status, color = "☾ Slaapt – druk op een knop", DIM
+        elif on and w.last_event and time.time() - w.last_event[1] < 1.5:
             status += f"   ⚡ {EVENTS.get(w.last_event[0], '')}"
         self._cfg(self.status, text=status, fill=color)
-        for i, led in enumerate(self.leds):
-            self._cfg(led, fill=ACCENT if on and i == self.player - 1 else CHIP)
+        for i, led in enumerate(self.leds):          # zelfde LEDs als op de Wiimote
+            self._cfg(led, fill=ACCENT if on and w.leds & (0x10 << i) else CHIP)
 
         if on and w.battery is not None:
             col = WARN if w.battery_low or w.battery < 20 else OK
@@ -1238,6 +1258,10 @@ class App:
         self.library = Library(SOUND_DIR, CACHE_DIR, self.cur_fmt,
                                on_change=self._library_changed)
         self.triggers = Triggers(TRIGGER_FILE)
+        self.settings = load_settings()
+        sleep = self.settings.get("sleep_minutes", SLEEP_DEFAULT)
+        if sleep not in SLEEP_CHOICES.values():
+            sleep = SLEEP_DEFAULT
 
         # gestreepte achtergrond achter alles
         self.backdrop = stripe_canvas(self.root)
@@ -1269,6 +1293,9 @@ class App:
         TextLabel(bar, "Volume", DIM, F(11, "bold")).pack(side="left", padx=(18, 4))
         Slider(bar, self.cur_vol,
                lambda v: setattr(self, "cur_vol", v)).pack(side="left")
+        TextLabel(bar, "Slaaptimer", DIM, F(11, "bold")).pack(side="left", padx=(18, 4))
+        MenuButton(bar, next(k for k, v in SLEEP_CHOICES.items() if v == sleep),
+                   SLEEP_CHOICES, self._sleep_changed, size=11).pack(side="left")
         FlatButton(bar, "▶ Speel op alle", lambda: self.play_selected(
             self.manager.connected()), bg=ACCENT, fg=WHITE).pack(side="right")
 
@@ -1302,7 +1329,8 @@ class App:
         print(f"· bibliotheek: {len(self.library.names)} geluiden; Wiimote-zoeker starten",
               flush=True)
         self.manager = Manager(on_event=self.handle_event,
-                               use_bluetooth=not os.environ.get("WIIMOTE_NO_BT"))
+                               use_bluetooth=not os.environ.get("WIIMOTE_NO_BT"),
+                               sleep_minutes=sleep)
         print(f"· zoeker gestart (Bluetooth zonder koppelen: "
               f"{'aan' if self.manager.bt else 'uit ' + self.manager.bt_note})", flush=True)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -1507,6 +1535,12 @@ class App:
         self.cur_fmt = fmt
         self.library.set_format(fmt)
         self._lib_dirty = True
+
+    def _sleep_changed(self, choice):
+        minutes = SLEEP_CHOICES[choice]
+        self.manager.set_sleep(minutes)
+        self.settings["sleep_minutes"] = minutes
+        save_settings(self.settings)
 
     def beep_data(self):
         fmt = self.cur_fmt

@@ -139,6 +139,11 @@ class BTLink:
     def close(self):
         self.scanner.outbox.put((self, None))
 
+    def disconnect(self):
+        """Verbinding verbreken (sluit ook de basisverbinding): Wiimote gaat uit."""
+        self.close()
+        return True
+
 
 class Scanner:
     """Eigen thread: zoekt Wiimotes, opent kanalen en verstuurt rapporten.
