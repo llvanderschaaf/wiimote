@@ -46,6 +46,7 @@ passend artefact mag als dat iets duidelijker maakt.
 | Bestand | Inhoud |
 |---|---|
 | `Wiimote Hub.command` | Starter (dubbelklik). Installeert `hidapi`, `tkinterdnd2`, `pyobjc-framework-IOBluetooth`; logt naar `hub-log.txt` |
+| `Wiimote Hub.bat` | Starter voor Windows (dubbelklik). Installeert `hidapi` en `tkinterdnd2`; logt naar `hub-log.txt`. Niet in Program Files zetten (alleen-lezen) |
 | `wiimote_hub.py` | Venster (tkinter) in Wii-menu-stijl: licht/blauw, ronde 'kanaal'-tegels per speler met tv-ruis als er niets verbonden is, onderbalk met klok + ronde Herstart/Stop-knoppen, zijpaneel Geluiden/Triggers. Schaalt mee met het venster; volledig scherm via knop, ⌘F of F11 (Esc = terug), ook op ultrawide. Alles zelf getekend, geen Nintendo-assets |
 | `beeldmateriaal/` | Originele ruis-GIF + kant-en-klare ruis-GIF's per schaal (`ruis_100.gif` … `ruis_300.gif`, rechthoekig, 85 beelden à 30 ms). De app kiest de kleinste die past, snijdt op het midden bij, speelt elk 2e beeld af en rondt de hoeken af met hoekstukjes. Ook `hand.png` (muis) |
 | `maak_hand.py` | Maakt de muiscursor `beeldmateriaal/hand.png` uit `hand_bron.png` (cijfer weg, zwart-wit, vingertop in het midden = klikpunt) |
