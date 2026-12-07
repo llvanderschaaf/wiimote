@@ -32,6 +32,8 @@ BUTTONS = {  # naam: (byte, masker)
 #          4000 Hz -> 100 pakketjes/s: meer hoge tonen, maar een originele Wiimote
 #          weigert dan ~15% van de pakketjes (tikjes). 5/6 kHz: nog meer, afgevallen.
 #   PCM:   8 bit per sample (signed), 2000 Hz -> 100 pakketjes/s
+#          3/4 kHz (test): 150/200 pakketjes/s. Minder ruis dan ADPCM, maar
+#          oudere Wiimotes en PC-Bluetooth halen dat tempo vaak niet (tikjes).
 FORMATS = {
     "ADPCM 3 kHz": dict(kind="adpcm", rate=3000, code=0x00,
                         divisor=6_000_000 // 3000, max_vol=0x40),
@@ -39,6 +41,10 @@ FORMATS = {
                         divisor=6_000_000 // 4000, max_vol=0x40),
     "PCM 2 kHz": dict(kind="pcm", rate=2000, code=0x40,
                       divisor=12_000_000 // 2000, max_vol=0xFF),
+    "PCM 3 kHz (test)": dict(kind="pcm", rate=3000, code=0x40,
+                             divisor=12_000_000 // 3000, max_vol=0xFF),
+    "PCM 4 kHz (test)": dict(kind="pcm", rate=4000, code=0x40,
+                             divisor=12_000_000 // 4000, max_vol=0xFF),
 }
 
 # Events die aan geluid/trillen gekoppeld kunnen worden: sleutel -> naam

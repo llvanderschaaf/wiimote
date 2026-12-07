@@ -26,7 +26,7 @@ import tkinter.font as tkfont
 import zlib
 from tkinter import filedialog
 
-from wiimote_audio import MEDIA_EXT, Library, beep_samples, encode
+from wiimote_audio import MEDIA_EXT, PROCESSING, Library, beep_samples, encode
 from wiimote_core import EVENTS, FORMATS, MAX_PLAYERS, Manager
 
 try:
@@ -1266,6 +1266,9 @@ class App:
         TextLabel(bar, "Formaat", DIM, F(11, "bold")).pack(side="left")
         MenuButton(bar, self.cur_fmt, FORMATS, self._format_changed,
                    size=11).pack(side="left", padx=(6, 0))
+        TextLabel(bar, "Bewerking", DIM, F(11, "bold")).pack(side="left", padx=(18, 4))
+        MenuButton(bar, self.library.processing, PROCESSING, self._processing_changed,
+                   size=11).pack(side="left")
         TextLabel(bar, "Volume", DIM, F(11, "bold")).pack(side="left", padx=(18, 4))
         Slider(bar, self.cur_vol,
                lambda v: setattr(self, "cur_vol", v)).pack(side="left")
@@ -1503,6 +1506,10 @@ class App:
             subprocess.run(["open", SOUND_DIR], check=False)
 
     # -- geluid
+    def _processing_changed(self, processing):
+        self.library.set_processing(processing)
+        self._lib_dirty = True
+
     def _format_changed(self, fmt):
         self.cur_fmt = fmt
         self.library.set_format(fmt)

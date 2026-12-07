@@ -39,6 +39,9 @@ COMP_RATIO = 4
 COMP_ATTACK = 0.003        # s; 0 = direct, maar dat vervormt elke golf (kraak)
 COMP_RELEASE = 0.12        # s
 PEAK = 26000               # doelpiek; ruimte laten zodat de ADPCM-decoder niet afkapt
+# Bewerking: "Speaker-klaar" = bas eruit + compressor + zo luid mogelijk;
+# "Ruw" = alleen omzetten naar mono op de juiste samplerate, verder niets.
+PROCESSING = ("Speaker-klaar", "Ruw")
 INTERMEDIATE = 8           # omzetters leveren rate*8 Hz, daarna zelf netjes omlaag
 FADE_IN, FADE_OUT = 0.005, 0.010   # s, tegen tikken aan begin en eind
 
@@ -255,8 +258,8 @@ def speaker_ready(samples, rate):
     return [int(round(s * gain)) for s in x]
 
 
-def load_samples(path, rate):
-    """Elk audio- of videobestand -> mono samples, klaar voor de speaker."""
+def load_samples(path, rate, processing=PROCESSING[0]):
+    """Elk audio- of videobestand -> mono samples (bewerkt of ruw)."""
     fd, tmp = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     try:
@@ -267,6 +270,8 @@ def load_samples(path, rate):
             os.remove(tmp)
     if not samples:
         raise RuntimeError("geen geluid gevonden in dit bestand")
+    if processing == "Ruw":
+        return [max(-32768, min(32767, s)) for s in samples]
     return speaker_ready(samples, rate)
 
 # --------------------------------------------------------------- bibliotheek
@@ -275,8 +280,10 @@ def load_samples(path, rate):
 class Library:
     """De map met geluiden, met omzetten op de achtergrond en een cache."""
 
-    def __init__(self, folder, cache_dir, fmt, on_change=None):
+    def __init__(self, folder, cache_dir, fmt, on_change=None,
+                 processing=PROCESSING[0]):
         self.folder, self.cache_dir, self.fmt = folder, cache_dir, fmt
+        self.processing = processing
         self.on_change = on_change or (lambda: None)
         os.makedirs(folder, exist_ok=True)
         os.makedirs(cache_dir, exist_ok=True)
@@ -308,6 +315,8 @@ class Library:
     def cache_file(self, name, fmt):
         st = os.stat(self.path(name))
         key = f"{name}|{st.st_size}|{st.st_mtime_ns}|{fmt}|v{CODEC_VERSION}"
+        if self.processing != PROCESSING[0]:
+            key += f"|{self.processing}"
         return os.path.join(self.cache_dir, hashlib.sha1(key.encode()).hexdigest() + ".bin")
 
     def cached(self, name, fmt):
@@ -326,7 +335,8 @@ class Library:
             data = self.cached(name, fmt)
             if data is not None:
                 return data
-            data = encode(load_samples(self.path(name), FORMATS[fmt]["rate"]), fmt)
+            data = encode(load_samples(self.path(name), FORMATS[fmt]["rate"],
+                                       self.processing), fmt)
             target = self.cache_file(name, fmt)
             with open(target + ".tmp", "wb") as f:
                 f.write(data)
@@ -335,6 +345,10 @@ class Library:
 
     def set_format(self, fmt):
         self.fmt = fmt
+        self.refresh(force=True)
+
+    def set_processing(self, processing):
+        self.processing = processing
         self.refresh(force=True)
 
     def refresh(self, force=False):
