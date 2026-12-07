@@ -113,6 +113,43 @@ def set_font_scale(s):
         font.configure(size=max(1, round(size * s)))
 
 
+_CAP = {}
+
+
+def _cap_ratio(font):
+    """Hoofdletterhoogte als deel van de lettergrootte. Exact via macOS
+    (AppKit) als dat er is, anders een gangbare schatting."""
+    fam, weight = font.actual("family"), font.actual("weight")
+    if (fam, weight) not in _CAP:
+        ratio = 0.72
+        try:
+            from AppKit import NSFontManager
+            nsf = NSFontManager.sharedFontManager().fontWithFamily_traits_weight_size_(
+                fam, 2 if weight == "bold" else 0, 5, 100.0)
+            if nsf is not None and nsf.capHeight() > 0:
+                ratio = nsf.capHeight() / 100.0
+        except Exception:  # noqa: BLE001 – geen AppKit: schatting is goed genoeg
+            pass
+        _CAP[(fam, weight)] = ratio
+    return _CAP[(fam, weight)]
+
+
+def text_dy(font):
+    """Verschuiving (px) om tekst optisch te centreren met anchor="center".
+
+    Tk centreert het hele regelvak (ascent + descent). Bij dit lettertype zit
+    er boven de letters veel lege ruimte, dus zakt de tekst. Wij centreren op
+    het midden van de hoofdletters: dy = (descent - ascent + caphoogte) / 2."""
+    asc, desc = font.metrics("ascent"), font.metrics("descent")
+    cap = _cap_ratio(font) * abs(font.actual("size"))
+    return (desc - asc + cap) / 2
+
+
+def base_dy(font):
+    """text_dy voor items die op basismaat getekend en daarna geschaald worden."""
+    return text_dy(font) / SCALE[0]
+
+
 def scale_canvas(c, s):
     """Schaal alles op een canvas (posities én lijndiktes) met factor s."""
     if s == 1:
@@ -262,14 +299,14 @@ def _segment(x1, y1, x2, y2, t):
 class SegmentDigit:
     """Dun, hol segmentcijfer zoals de klok in het Wii-menu."""
 
-    def __init__(self, c, x, y, w=20, h=38, t=5, color="#a3aab1"):
+    def __init__(self, c, x, y, w=20, h=38, t=5, color="#9B9B9B"):
         g, m = 2, y + h / 2
         coords = {"a": (x + g, y, x + w - g, y), "g": (x + g, m, x + w - g, m),
                   "d": (x + g, y + h, x + w - g, y + h),
                   "f": (x, y + g, x, m - g), "b": (x + w, y + g, x + w, m - g),
                   "e": (x, m + g, x, y + h - g), "c": (x + w, m + g, x + w, y + h - g)}
         self.c = c
-        self.items = {k: c.create_polygon(_segment(*v, t), fill="#fbfcfc",
+        self.items = {k: c.create_polygon(_segment(*v, t), fill="#9B9B9B",
                                           outline=color, width=1.4)
                       for k, v in coords.items()}
 
@@ -314,8 +351,8 @@ class FlatButton(tk.Canvas):
         outline = ACCENT if self._hover else (EDGE if plain else self.base)
         round_rect(self, 2, 2, w + 2, h + 2, h / 2, fill=self.base,
                    outline=outline, width=2 if self._hover else 1.5)
-        self.create_text(w / 2 + 2, h / 2 + 2, text=self._text, fill=self.fg,
-                         font=f)
+        self.create_text(w / 2 + 2, h / 2 + 2 + text_dy(f), text=self._text,
+                         fill=self.fg, font=f, anchor="center")
 
     def config(self, cnf=None, **kw):
         changed = False
@@ -341,8 +378,9 @@ class Chip:
     def __init__(self, c, x1, y1, x2, y2, text, command):
         self.c = c
         self.bg = round_rect(c, x1, y1, x2, y2, (y2 - y1) / 2, outline=EDGE)
-        self.tx = c.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=text,
-                                font=F(11, "bold"))
+        f = F(11, "bold")
+        self.tx = c.create_text((x1 + x2) / 2, (y1 + y2) / 2 + base_dy(f), text=text,
+                                font=f)
         for item in (self.bg, self.tx):
             c.tag_bind(item, "<Button-1>", lambda e: command())
             c.tag_bind(item, "<Enter>", lambda e: c.itemconfig(self.bg, outline=ACCENT, width=2))
@@ -393,7 +431,8 @@ class Card:
         self.chips = {}
         for name, (x, y) in self.CHIPS.items():
             r = round_rect(c, x - 14, y - 14, x + 14, y + 14, 14, outline=EDGE)
-            t = c.create_text(x, y, text=name, font=F(12, "bold"))
+            f = F(12, "bold")
+            t = c.create_text(x, y + base_dy(f), text=name, font=f)
             self.chips[name] = (r, t)
 
         # beweging
@@ -614,7 +653,7 @@ class BottomBar:
         dx = w / 2 - 58
         self.digits = [SegmentDigit(c, dx + x, 8) for x in (0, 28, 68, 96)]
         self.colon = [c.create_oval(w / 2 - 3, y, w / 2 + 3, y + 6,
-                                    fill="#fbfcfc", outline="#a3aab1")
+                                    fill="#9B9B9B", outline="#9B9B9B")
                       for y in (17, 33)]
         self.time_id = True
         self.date_id = c.create_text(w / 2, 92, font=F(17), fill="#6d747c")
@@ -634,7 +673,8 @@ class BottomBar:
                       outline="#cfd5da", width=1, tags=(tag,))
         c.create_oval(x - r, y - r, x + r, y + r, fill=WHITE, outline=ACCENT_SOFT,
                       width=3, tags=(tag, tag + "_ring"))
-        c.create_text(x, y, text=icon, font=F(26), tags=(tag, tag + "_icon"))
+        c.create_text(x, y + base_dy(F(26)), text=icon, font=F(26),
+                      tags=(tag, tag + "_icon"))
         c.tag_bind(tag, "<Button-1>", lambda e: command())
         c.tag_bind(tag, "<Enter>", lambda e: self._set_hover(tag))
         c.tag_bind(tag, "<Leave>", lambda e: self._set_hover(None))

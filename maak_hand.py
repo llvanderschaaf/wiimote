@@ -1,82 +1,80 @@
 """
-Tekent de muiscursor: een grijs, wijzend handje in Wii-menu-stijl (zelf
-getekend, zonder nummer). Uitvoer: beeldmateriaal/hand.png
+Maakt de muiscursor beeldmateriaal/hand.png uit beeldmateriaal/hand_bron.png:
 
-Tk op macOS gebruikt het midden van het plaatje als klikpunt. Daarom staat
-de vingertop precies in het midden van een verder doorzichtig vlak.
+1. Het cijfer (blauw) weghalen: die pixels worden per regel opgevuld met de
+   vulkleur links en rechts ervan (de vulling verloopt alleen van boven naar
+   onder, dus dat valt niet op).
+2. Zwart-wit maken (grijstinten, doorzichtigheid en schaduw blijven).
+3. Verkleinen en zo plaatsen dat de vingertop precies in het midden staat:
+   Tk op macOS gebruikt het midden van het plaatje als klikpunt.
 
 Gebruik:  python3 maak_hand.py
-Nodig:    Pillow (alleen voor dit script, niet voor de app).
+Nodig:    numpy en Pillow (alleen voor dit script, niet voor de app).
 """
 import os
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+import numpy as np
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(HERE, "beeldmateriaal", "hand_bron.png")
 OUT = os.path.join(HERE, "beeldmateriaal", "hand.png")
 
-BIG = 1024            # tekenen op groot formaat, daarna verkleinen (gladde randen)
-FINAL = 128           # pixels; met 144 dpi = 64 punten (hand zelf ~32)
-TILT = 18             # graden naar links gekanteld
-FILL_TOP, FILL_BOTTOM = (246, 247, 248), (196, 201, 206)
-LINE = (98, 105, 112)
+DIGIT_BOX = (168, 132, 210, 156)   # y1, x1, y2, x2: gebied waar het cijfer staat
+HAND_PX = 80                       # hoogte van de hand in pixels (144 dpi = 40 punten)
 
 
-def shape():
-    """Silhouet van de hand (vingertop in het midden), plus vingerlijnen."""
-    c = BIG // 2
-    u = BIG / 512                     # eenheid: ontwerp op 512, schaal naar BIG
-    m = Image.new("L", (BIG, BIG), 0)
-    d = ImageDraw.Draw(m)
-
-    def rr(x1, y1, x2, y2, r):
-        d.rounded_rectangle([c + x1 * u, c + y1 * u, c + x2 * u, c + y2 * u],
-                            radius=r * u, fill=255)
-    rr(-22, 0, 22, 118, 22)                 # wijsvinger
-    rr(16, 70, 56, 140, 20)                 # gebogen middelvinger
-    rr(50, 80, 88, 142, 19)                 # ringvinger
-    rr(82, 92, 112, 146, 15)                # pink
-    rr(-30, 96, 108, 232, 42)               # handpalm
-    # duim: schuin naar linksboven
-    t = Image.new("L", (BIG, BIG), 0)
-    ImageDraw.Draw(t).rounded_rectangle(
-        [c - 78 * u, c + 104 * u, c + 10 * u, c + 154 * u], radius=25 * u, fill=255)
-    t = t.rotate(-32, center=(c - 10 * u, c + 140 * u), resample=Image.BICUBIC)
-    m = ImageChops.lighter(m, t)
-
-    lines = Image.new("L", (BIG, BIG), 0)
-    ld = ImageDraw.Draw(lines)
-    w = int(5 * u)
-    for x, y1, y2 in ((53, 100, 128), (85, 110, 132)):
-        ld.line([c + x * u, c + y1 * u, c + x * u, c + y2 * u], fill=255, width=w)
-    return m, lines
+def remove_digit(rgba):
+    a = rgba.astype(np.float32)
+    r, g, b, al = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
+    y1, x1, y2, x2 = DIGIT_BOX
+    box = np.zeros(r.shape, bool)
+    box[y1:y2, x1:x2] = True
+    # cijfer = blauw (weinig rood), maar niet de zwarte rand
+    digit = box & (al > 0) & (r < 196) & (b > 200)
+    grow = digit.copy()                                     # 1 px marge (zachte rand)
+    grow[1:] |= digit[:-1]; grow[:-1] |= digit[1:]
+    grow[:, 1:] |= digit[:, :-1]; grow[:, :-1] |= digit[:, 1:]
+    digit = grow & box & (al > 0) & (np.maximum(np.maximum(r, g), b) > 120)   # geen zwarte rand
+    out = a.copy()
+    for y in np.where(digit.any(1))[0]:
+        xs = np.where(digit[y])[0]
+        left, right = xs.min() - 1, xs.max() + 1
+        for c in range(3):
+            lv, rv = a[y, left, c], a[y, right, c]
+            out[y, xs, c] = lv + (rv - lv) * (xs - left) / max(1, right - left)
+    return out.astype(np.uint8), int(digit.sum())
 
 
-def render():
-    mask, lines = shape()
-    outline = mask.filter(ImageFilter.MaxFilter(25))          # rand eromheen
-    # vulling met zacht verloop van licht (boven) naar grijs (onder)
-    grad = Image.linear_gradient("L").resize((BIG, BIG))
-    fill = Image.merge("RGB", [grad.point(lambda v, a=a, b=b: a + (b - a) * v / 255)
-                               for a, b in zip(FILL_TOP, FILL_BOTTOM)])
-    img = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
-    shadow = outline.filter(ImageFilter.GaussianBlur(14)).point(lambda v: v * 0.35)
-    img.paste((0, 0, 0, 255), (10, 16), shadow)               # zachte schaduw
-    img.paste(LINE + (255,), (0, 0), outline)
-    img.paste(fill, (0, 0), mask)
-    shine = mask.filter(ImageFilter.MinFilter(41)).filter(ImageFilter.GaussianBlur(10))
-    shine = ImageChops.multiply(shine, Image.linear_gradient("L").rotate(180)
-                                .resize((BIG, BIG)).point(lambda v: v * 0.5))
-    img.paste((255, 255, 255, 255), (0, 0), shine)            # glans bovenop
-    img.paste(LINE + (255,), (0, 0), ImageChops.multiply(lines, mask))
-    img = img.rotate(TILT, center=(BIG // 2, BIG // 2), resample=Image.BICUBIC)
-    return img.resize((FINAL, FINAL), Image.LANCZOS)
+def to_gray(rgba):
+    a = rgba.astype(np.float32)
+    lum = 0.299 * a[..., 0] + 0.587 * a[..., 1] + 0.114 * a[..., 2]
+    # licht verloop iets duidelijker houden: lichtblauw -> lichtgrijs
+    lum = np.clip(255 - (255 - lum) * 1.6, 0, 255)
+    out = np.empty_like(a)
+    out[..., 0] = out[..., 1] = out[..., 2] = lum
+    out[..., 3] = a[..., 3]
+    return out.astype(np.uint8)
 
 
 def main():
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    render().save(OUT, dpi=(144, 144))
-    print("opgeslagen:", OUT)
+    src = np.asarray(Image.open(SRC).convert("RGBA"))
+    clean, n = remove_digit(src)
+    gray = Image.fromarray(to_gray(clean), "RGBA")
+    x1, y1, x2, y2 = gray.getbbox()
+    hand = gray.crop((x1, y1, x2, y2))
+    # vingertop: midden van de bovenste ondoorzichtige pixels
+    alpha = np.asarray(hand)[..., 3]
+    top = np.where(alpha[2] > 128)[0]
+    tip_x = (top.min() + top.max()) / 2
+    k = HAND_PX / hand.height
+    hand = hand.resize((round(hand.width * k), HAND_PX), Image.LANCZOS)
+    tip_x *= k
+    side = 2 * max(HAND_PX, hand.width)
+    canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+    canvas.alpha_composite(hand, (round(side / 2 - tip_x), side // 2 - 1))
+    canvas.save(OUT, dpi=(144, 144))
+    print(f"cijfer weggehaald ({n} px), opgeslagen: {OUT}")
 
 
 if __name__ == "__main__":
