@@ -53,7 +53,8 @@ passend artefact mag als dat iets duidelijker maakt.
 | `wiimote_hub.py.bak-donker` | Vorige (donkere) versie van het venster, als reservekopie |
 | `wiimote_core.py` | Wiimote-logica, los van de interface: `Wiimote`, `Manager`, `HidTransport`, events, speaker, trillen |
 | `wiimote_bt.py` | macOS: Wiimote zoeken/verbinden zonder koppelen (IOBluetooth via PyObjC) |
-| `wiimote_audio.py` | Omzetten (afconvert → avconvert → ffmpeg), ADPCM/PCM-codering, `Library` met cache |
+| `wiimote_audio.py` | Omzetten (afconvert → avconvert → ffmpeg), klaarmaken voor de speaker (hoogdoorlaat 350 Hz, compressor, in-/uitfaden), ADPCM/PCM-codering, `Library` met cache (`CODEC_VERSION` ophogen = cache vernieuwen) |
+| `wiimote_adpcm.py` | Yamaha-ADPCM: snelle en trellis-codering, decoder volgen, `settle` (decoder terug naar nul) |
 | `geluiden/` | Geluiden en video's voor de bibliotheek |
 | `.cache/` | Omgezette geluiden (verborgen, ruimt zichzelf op) |
 | `triggers.json` | Triggerregels: `{"enabled": true, "rules": [{"event", "sound", "rumble"}]}` |
@@ -76,8 +77,36 @@ Een brug-apparaat kan straks gewoon een derde transport worden (bijv. `UdpLink`)
   config `A20001 = 00 FF RR RR VV 00 00`, `A20008=01`, `0x19 00` ontdempen;
   data via `0x18` (max. 20 bytes, lengte << 3).
   - ADPCM (Yamaha, 4 bit): 3000 Hz, deler 6 MHz/3000, volume max 0x40 → 75 pakketjes/s.
+  - ADPCM 4000 Hz (deler 1500) → 100 pakketjes/s: meer hoge tonen, maar meer verlies (zie
+    metingen). 5 en 6 kHz zijn getest en weer weggehaald. Volgens de Linux-driver is via
+    Bluetooth ~1000–4000 Hz realistisch; Dolphin meldt dat originele (niet-TR) Wiimotes
+    speakergeluid zonder "sniff mode" (niet instelbaar op Windows) vaak verminkt afspelen.
+  - **Oordeel Lucas (7 dec): ADPCM 3 kHz klinkt het best**; volume boven 100%
+    (register tot 0x7F) hielp niet → weer weggehaald. Volledig verstaanbare spraak lukt
+    niet met deze Wiimote via Windows; een Wii Remote Plus (TR) zou beter moeten gaan.
+  - Verstaanbaarheid (SII-schatting, 7 dec): binnen de doorgelaten band is spraak al
+    volledig; wat ontbreekt zijn de hoge tonen. 3 kHz ≈ 0,40 · 4 kHz ≈ 0,49 · 5 kHz ≈ 0,57.
+    EQ/hoge tonen opkrikken hielp niet. Alleen een hogere samplerate (of luider) helpt nog.
+  - Na elk geluid schrijft `_play` een regel `· speaker P1: …` in het log: gehaalde
+    pakketjes/s, hoe laat, langste write, en foutmeldingen van de Wiimote (rapport `0x22`
+    op `0x18` met foutcode ≠ 0 = speakerdata geweigerd).
+  - **Metingen op echte Wiimote (7 dec, Windows, originele RVL-CNT-01, foutcode altijd 4):**
+    - Geweigerd: 3 kHz ~5–8%, 4 kHz ~15–18%, 5 kHz ~21%, 6 kHz ~29%. Willekeurig verdeeld,
+      vanaf het begin van een geluid; bij half tempo nog ~1%.
+    - Helpt **niet**: 5% trager sturen, tijdens afspelen alleen knoppen rapporteren,
+      IR-camera uit, pakketjes op de invoerrapporten van de Wiimote laten aansluiten (erger).
+    - Geen bevestiging per pakketje (bit 0x02 op `0x18` doet niets). Antwoordtijd van de
+      Wiimote 16–36 ms (mediaan ~22), sterk wisselend → een weigering is niet betrouwbaar
+      aan één pakketje te koppelen; herstel achteraf leverde in simulatie weinig op.
+    - Een geweigerd pakketje geeft vooral een DC-sprong (hoorbaar als tikje) + 13 ms
+      weg; binnen de speakerband ~25 dB onder het signaal. SII-schatting incl. verlies:
+      3 kHz 0,35 · 4 kHz 0,37 · 5 kHz 0,41 · 6 kHz 0,43 → het oor moet kiezen.
+    - Invoerrapporten komen met ~93/s binnen (niet 100).
   - PCM (8 bit signed): 2000 Hz, deler 12 MHz/2000, volume max 0xFF → 100 pakketjes/s.
   - Speaker blijft 10 s "warm" na afspelen (snelle triggers), daarna uit.
+  - Warm = alleen dempen/ontdempen, dus de ADPCM-decoder onthoudt waar hij was. Na elk
+    geluid (ook als het onderbroken wordt) stuurt `_play` een kort staartje dat de
+    decoder naar nul brengt; anders begint het volgende geluid vervormd (getest in simulatie).
 - Batterij: byte 6 van het statusrapport (~0xC8 = vol), plus een vlag voor bijna leeg.
 
 ## Ideeën en plannen

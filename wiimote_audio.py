@@ -1,5 +1,6 @@
 """
-Geluid voor de Wiimote: omzetten (ook uit video), coderen en cachen.
+Geluid voor de Wiimote: omzetten (ook uit video), klaarmaken voor het
+speakertje (bas eruit, comprimeren), coderen en cachen.
 
 Omzetten gaat, in deze volgorde, met:
   1. afconvert  (ingebouwd in macOS; mp3, m4a, wav, aiff, flac, ...)
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import wave
 
+import wiimote_adpcm as adpcm
 from wiimote_core import FORMATS
 
 AUDIO_EXT = {".wav", ".aif", ".aiff", ".aifc", ".mp3", ".m4a", ".aac", ".caf",
@@ -26,33 +28,43 @@ AUDIO_EXT = {".wav", ".aif", ".aiff", ".aifc", ".mp3", ".m4a", ".aac", ".caf",
 VIDEO_EXT = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
 MEDIA_EXT = AUDIO_EXT | VIDEO_EXT
 
+CODEC_VERSION = 2          # ophogen als omzetten/coderen verandert: cache wordt vernieuwd
+
+# Het speakertje speelt vrijwel niets onder ~350 Hz: dat weghalen geeft ruimte aan
+# de rest. Daarna zacht comprimeren, zodat de stillere stukken luider klinken.
+HIGHPASS_HZ = 350
+COMP_THRESHOLD_DB = -20    # ten opzichte van de piek
+COMP_RATIO = 4
+COMP_RELEASE = 0.08        # s
+FADE_IN, FADE_OUT = 0.005, 0.010   # s, tegen tikken aan begin en eind
+
 # ------------------------------------------------------------------ coderen
-_YAMAHA_DIFF = [1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15]
-_YAMAHA_SCALE = [230, 230, 230, 230, 307, 409, 512, 614] * 2
 
 
 def encode_adpcm(samples):
-    """16-bit samples -> Yamaha 4-bit ADPCM (hoge nibble eerst)."""
-    pred, step = 0, 127
-    nibbles = []
-    for s in samples:
-        delta = s - pred
-        n = min(7, abs(delta) * 4 // step) + (8 if delta < 0 else 0)
-        pred = max(-32768, min(32767, pred + int(step * _YAMAHA_DIFF[n] / 8)))
-        step = max(127, min(24576, (step * _YAMAHA_SCALE[n]) >> 8))
-        nibbles.append(n)
-    if len(nibbles) % 2:
-        nibbles.append(0)
-    return bytes((nibbles[i] << 4) | nibbles[i + 1]
-                 for i in range(0, len(nibbles), 2))
+    """16-bit samples -> Yamaha 4-bit ADPCM (trellis: zoekt over meerdere samples)."""
+    return adpcm.pack(adpcm.encode_trellis(samples)[0])
 
 
 def encode_pcm8(samples):
     return bytes((s >> 8) & 0xFF for s in samples)
 
 
+def fade(samples, rate):
+    """Kort in- en uitfaden, zodat begin en eind niet tikken."""
+    out = list(samples)
+    n_in = min(len(out) // 2, int(rate * FADE_IN))
+    n_out = min(len(out) // 2, int(rate * FADE_OUT))
+    for i in range(n_in):
+        out[i] = int(out[i] * i / n_in)
+    for i in range(n_out):
+        out[-1 - i] = int(out[-1 - i] * i / n_out)
+    return out
+
+
 def encode(samples, fmt):
     f = FORMATS[fmt]
+    samples = fade(samples, f["rate"])
     return encode_adpcm(samples) if f["kind"] == "adpcm" else encode_pcm8(samples)
 
 
@@ -145,8 +157,57 @@ def read_wav(path, rate):
     return mono
 
 
+def _biquad_highpass(x, rate, freq, q):
+    w0 = 2 * math.pi * freq / rate
+    cw, alpha = math.cos(w0), math.sin(w0) / (2 * q)
+    a0 = 1 + alpha
+    b0 = b2 = (1 + cw) / 2 / a0
+    b1 = -(1 + cw) / a0
+    a1, a2 = -2 * cw / a0, (1 - alpha) / a0
+    x1 = x2 = y1 = y2 = 0.0
+    out = []
+    for s in x:
+        y = b0 * s + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2, x1, y2, y1 = x1, s, y1, y
+        out.append(y)
+    return out
+
+
+def highpass(x, rate, freq=HIGHPASS_HZ):
+    """Hoogdoorlaatfilter, 4e-orde Butterworth (twee biquads)."""
+    if freq >= rate / 2:
+        return x
+    for q in (0.5412, 1.3066):
+        x = _biquad_highpass(x, rate, freq, q)
+    return x
+
+
+def compress(x, rate):
+    """Compressor: boven de drempel wordt het niveau COMP_RATIO keer zo klein.
+    Reageert direct op pieken (geen uitschieters), laat langzaam los."""
+    peak = max((abs(s) for s in x), default=0)
+    if not peak:
+        return x
+    thr = peak * 10 ** (COMP_THRESHOLD_DB / 20)
+    rel = math.exp(-1 / (COMP_RELEASE * rate))
+    power = 1 - 1 / COMP_RATIO
+    env, out = 0.0, []
+    for s in x:
+        env = max(abs(s), env * rel)
+        out.append(s * (thr / env) ** power if env > thr else s)
+    return out
+
+
+def speaker_ready(samples, rate):
+    """Klaarmaken voor het speakertje: bas eruit, comprimeren, zo luid mogelijk."""
+    x = compress(highpass(samples, rate), rate)
+    peak = max((abs(s) for s in x), default=0)
+    gain = 30000 / peak if peak else 0           # lo-fi: maximaal volume
+    return [int(round(s * gain)) for s in x]
+
+
 def load_samples(path, rate):
-    """Elk audio- of videobestand -> mono samples, zo luid mogelijk."""
+    """Elk audio- of videobestand -> mono samples, klaar voor de speaker."""
     fd, tmp = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     try:
@@ -157,11 +218,7 @@ def load_samples(path, rate):
             os.remove(tmp)
     if not samples:
         raise RuntimeError("geen geluid gevonden in dit bestand")
-    peak = max(abs(s) for s in samples)
-    if peak:
-        gain = 30000 / peak                  # lo-fi: maximaal volume
-        samples = [int(s * gain) for s in samples]
-    return samples
+    return speaker_ready(samples, rate)
 
 # --------------------------------------------------------------- bibliotheek
 
@@ -201,7 +258,7 @@ class Library:
 
     def cache_file(self, name, fmt):
         st = os.stat(self.path(name))
-        key = f"{name}|{st.st_size}|{st.st_mtime_ns}|{fmt}"
+        key = f"{name}|{st.st_size}|{st.st_mtime_ns}|{fmt}|v{CODEC_VERSION}"
         return os.path.join(self.cache_dir, hashlib.sha1(key.encode()).hexdigest() + ".bin")
 
     def cached(self, name, fmt):

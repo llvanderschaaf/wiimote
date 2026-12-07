@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 
+import wiimote_adpcm as adpcm
+
 try:
     import hid
 except ImportError:
@@ -26,11 +28,15 @@ BUTTONS = {  # naam: (byte, masker)
 }
 
 # Speakerformaten:
-#   ADPCM: 4 bit per sample (Yamaha), 3000 Hz -> 75 pakketjes/s
+#   ADPCM: 4 bit per sample (Yamaha), 3000 Hz -> 75 pakketjes/s (klinkt het best)
+#          4000 Hz -> 100 pakketjes/s: meer hoge tonen, maar een originele Wiimote
+#          weigert dan ~15% van de pakketjes (tikjes). 5/6 kHz: nog meer, afgevallen.
 #   PCM:   8 bit per sample (signed), 2000 Hz -> 100 pakketjes/s
 FORMATS = {
     "ADPCM 3 kHz": dict(kind="adpcm", rate=3000, code=0x00,
                         divisor=6_000_000 // 3000, max_vol=0x40),
+    "ADPCM 4 kHz": dict(kind="adpcm", rate=4000, code=0x00,
+                        divisor=6_000_000 // 4000, max_vol=0x40),
     "PCM 2 kHz": dict(kind="pcm", rate=2000, code=0x40,
                       divisor=12_000_000 // 2000, max_vol=0xFF),
 }
@@ -104,6 +110,9 @@ class Wiimote:
         # speaker
         self.spk_lock = threading.Lock()
         self.spk_cfg = None
+        self.spk_state = adpcm.START      # waar de ADPCM-decoder in de Wiimote staat
+        self.spk_errors = 0               # foutmeldingen (0x22) op speakerdata
+        self.spk_error_code = None
         self.spk_idle = 0.0
         self.play_id = 0
         self.playing = False
@@ -169,12 +178,13 @@ class Wiimote:
         self.play_id += 1
 
     def _speaker_ready(self, fmt, volume):
+        """Speaker aan en instellen (of alleen ontdempen). Geeft het volume-register."""
         f = FORMATS[fmt]
         vol = round(f["max_vol"] * max(0.0, min(1.0, volume)))
         cfg = (fmt, vol)
         if self.spk_cfg == cfg:              # staat al goed: alleen ontdempen
             self._send([0x19, 0x00])
-            return
+            return vol
         d = f["divisor"]
         self._send([0x14, 0x04])             # speaker aan
         self._send([0x19, 0x04])             # dempen tijdens instellen
@@ -184,29 +194,65 @@ class Wiimote:
         self._write_reg(0xA20008, [0x01])
         self._send([0x19, 0x00])             # dempen uit
         self.spk_cfg = cfg
+        self.spk_state = adpcm.START
+        return vol
+
+    def _stream(self, data, interval, stats, my_id=None, track=False):
+        """Stuur audio in pakketjes van 20 bytes, in het tempo van de speaker.
+        Stopt als er een ander geluid gestart is (my_id klopt niet meer).
+        Met track=True wordt bijgehouden waar de ADPCM-decoder uitkomt.
+        `stats` houdt bij hoe goed het tempo gehaald wordt (voor het log)."""
+        t = time.perf_counter()
+        for i in range(0, len(data), 20):
+            if (my_id is not None and my_id != self.play_id) or not self.alive:
+                break
+            chunk = data[i:i + 20]
+            before = time.perf_counter()
+            stats["late"] = max(stats["late"], before - t)
+            self._send([0x18, len(chunk) << 3] + list(chunk), delay=0)
+            stats["write"] = max(stats["write"], time.perf_counter() - before)
+            stats["packets"] += 1
+            if track:
+                self.spk_state = adpcm.advance(self.spk_state, chunk)
+            t += interval
+            wait = t - time.perf_counter()
+            if wait > 0:
+                time.sleep(wait)
+            elif wait < -0.25:               # te ver achter: inhalen
+                stats["resets"] += 1
+                t = time.perf_counter()
 
     def _play(self, my_id, data, fmt, volume):
         with self.spk_lock:
             if my_id != self.play_id:
                 return                       # al weer vervangen
             self.playing = True
+            stats = dict(packets=0, late=0.0, write=0.0, resets=0)
+            errors = self.spk_errors
             try:
-                self._speaker_ready(fmt, volume)
+                vol = self._speaker_ready(fmt, volume)
                 f = FORMATS[fmt]
-                per_byte = 2 if f["kind"] == "adpcm" else 1
-                interval = 20 * per_byte / f["rate"]     # s per pakketje
-                t = time.perf_counter()
-                for i in range(0, len(data), 20):
-                    if my_id != self.play_id or not self.alive:
-                        break
-                    chunk = data[i:i + 20]
-                    self._send([0x18, len(chunk) << 3] + list(chunk), delay=0)
-                    t += interval
-                    wait = t - time.perf_counter()
-                    if wait > 0:
-                        time.sleep(wait)
-                    elif wait < -0.25:               # te ver achter: inhalen
-                        t = time.perf_counter()
+                is_adpcm = f["kind"] == "adpcm"
+                interval = 20 * (2 if is_adpcm else 1) / f["rate"]   # s per pakketje
+                start = time.perf_counter()
+                self._stream(data, interval, stats, my_id, track=is_adpcm)
+                interrupted = my_id != self.play_id
+                if is_adpcm:
+                    # Klaar of onderbroken: de decoder in de Wiimote onthoudt waar
+                    # hij was. Breng hem rustig naar nul, anders begint het volgende
+                    # geluid scheef (vervormd, met een plop).
+                    self._stream(adpcm.settle(self.spk_state, f["rate"]), interval,
+                                 stats, track=True)
+                secs = time.perf_counter() - start
+                refused = self.spk_errors - errors
+                print(f"· speaker P{self.player}: {fmt}, volume 0x{vol:02X}, "
+                      f"{stats['packets']} pakketjes in {secs:.2f} s = "
+                      f"{stats['packets'] / max(secs, 1e-3):.0f}/s (doel {1 / interval:.0f}/s), "
+                      f"max {stats['late'] * 1000:.0f} ms te laat, langste write "
+                      f"{stats['write'] * 1000:.0f} ms, ingehaald {stats['resets']}x, "
+                      f"foutmeldingen Wiimote {refused}"
+                      f"{f' (code {self.spk_error_code})' if refused else ''}"
+                      f"{', onderbroken' if interrupted else ''}", flush=True)
             except (OSError, ValueError):
                 self.alive = False
             finally:
@@ -276,6 +322,11 @@ class Wiimote:
             self.battery = min(100, round(d[6] / 200 * 100))
             self._status_seen = True
             self._send([0x12, 0x04, 0x37])    # verplicht na status
+
+        elif rid == 0x22:                     # bevestiging/foutmelding op een rapport
+            if len(d) > 4 and d[3] == 0x18 and d[4]:
+                self.spk_errors += 1          # speakerdata geweigerd (bv. te snel)
+                self.spk_error_code = d[4]
 
         elif rid == 0x37:
             self.accel = ((d[3] << 2) | ((d[1] >> 5) & 3),
