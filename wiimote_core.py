@@ -4,7 +4,9 @@ Wiimote-kern: verbinden, uitlezen, trillen, speaker en events.
 Los van de interface, zodat hij later ook voor bv. een Steam-brug
 hergebruikt kan worden.
 """
+import json
 import math
+import os
 import sys
 import threading
 import time
@@ -67,6 +69,21 @@ FORMATS = {
     "PCM 4 kHz (test)": dict(kind="pcm", rate=4000, code=0x40,
                              divisor=12_000_000 // 4000, max_vol=PCM_MAX_VOL),
 }
+
+# Toonhoogte-correctie: als de Wiimote sneller (of trager) afspeelt dan ingesteld,
+# zet dan in speaker.json per formaat de gemeten factor, bv. {"ADPCM 3 kHz": 1.12}
+# (stemtoon van 440 Hz klinkt als 493 Hz -> 493 / 440 = 1.12). We coderen en sturen
+# dan op die echte snelheid, zodat de toon klopt.
+SPEAKER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "speaker.json")
+PITCH_FIX = {}
+try:
+    with open(SPEAKER_FILE, encoding="utf-8") as _f:
+        PITCH_FIX = {k: float(v) for k, v in json.load(_f).items() if k in FORMATS}
+except (OSError, ValueError, AttributeError):
+    pass
+for _name, _f in FORMATS.items():
+    _f["nominal"] = _f["rate"]
+    _f["rate"] = round(_f["rate"] * PITCH_FIX.get(_name, 1.0))
 
 # Events die aan geluid/trillen gekoppeld kunnen worden: sleutel -> naam
 _BUTTON_LABELS = {"A": "A", "B": "B", "1": "1", "2": "2", "+": "+", "−": "−",
@@ -140,6 +157,7 @@ class Wiimote:
         self.spk_state = adpcm.START      # waar de ADPCM-decoder in de Wiimote staat
         self.spk_errors = 0               # foutmeldingen (0x22) op speakerdata
         self.spk_error_code = None
+        self.reg_errors = 0               # geweigerde register-writes (0x16)
         self.spk_idle = 0.0
         self.play_id = 0
         self.playing = False
@@ -275,7 +293,7 @@ class Wiimote:
                                  stats, track=True)
                 secs = time.perf_counter() - start
                 refused = self.spk_errors - errors
-                print(f"· speaker P{self.player}: {fmt}, volume 0x{vol:02X}, "
+                print(f"· speaker P{self.player}: {fmt} ({f['rate']} Hz), volume 0x{vol:02X}, "
                       f"{stats['packets']} pakketjes in {secs:.2f} s = "
                       f"{stats['packets'] / max(secs, 1e-3):.0f}/s (doel {1 / interval:.0f}/s), "
                       f"max {stats['late'] * 1000:.0f} ms te laat, langste write "
@@ -357,6 +375,10 @@ class Wiimote:
             if len(d) > 4 and d[3] == 0x18 and d[4]:
                 self.spk_errors += 1          # speakerdata geweigerd (bv. te snel)
                 self.spk_error_code = d[4]
+            elif len(d) > 4 and d[3] == 0x16 and d[4]:
+                self.reg_errors += 1          # instelling niet geschreven (bv. samplerate!)
+                print(f"· P{self.player}: register-write geweigerd (code {d[4]})",
+                      flush=True)
 
         elif rid == 0x37:
             self.accel = ((d[3] << 2) | ((d[1] >> 5) & 3),

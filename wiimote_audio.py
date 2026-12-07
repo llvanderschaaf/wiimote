@@ -335,7 +335,8 @@ class Library:
 
     def cache_file(self, name, fmt):
         st = os.stat(self.path(name))
-        key = f"{name}|{st.st_size}|{st.st_mtime_ns}|{fmt}|v{CODEC_VERSION}"
+        key = (f"{name}|{st.st_size}|{st.st_mtime_ns}|{fmt}|{FORMATS[fmt]['rate']}"
+               f"|v{CODEC_VERSION}")
         if self.processing != PROCESSING[0]:
             key += f"|{self.processing}"
         return os.path.join(self.cache_dir, hashlib.sha1(key.encode()).hexdigest() + ".bin")
