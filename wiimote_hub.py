@@ -73,12 +73,15 @@ BEEP = "🔔 Piep (ingebouwd)"
 EVENT_KEYS = {v: k for k, v in EVENTS.items()}
 MAX_RULES = 12
 
-# Wii-menu-achtig palet: lichtgrijs/wit met helderblauw
-BG, CARD, LINE = "#eef1f4", "#ffffff", "#d5dbe1"
-EDGE, PANEL, WHITE = "#c3cbd3", "#dde2e7", "#ffffff"
-TEXT, DIM, ACCENT = "#4b5058", "#9aa2ab", "#29a8e0"
-ACCENT_SOFT, SCREEN = "#9fdcf5", "#f4f6f8"
-OK, WARN, CHIP = "#45b549", "#e5534b", "#eceff2"
+# Wii-menu-achtig palet: neutraal lichtgrijs/wit met helderblauw
+# (achtergrond: fijne horizontale strepen, zie stripe_rgb)
+STRIPE_LO, STRIPE_HI = (227, 228, 229), (237, 238, 239)
+BG, CARD, LINE = "#e3e4e5", "#ffffff", "#d6d8da"
+EDGE, PANEL, WHITE = "#c4c7ca", "#d2d3d9", "#ffffff"
+TEXT, DIM, ACCENT = "#4d5055", "#999ca1", "#29a8e0"
+ACCENT_SOFT, SCREEN = "#9fdcf5", "#f5f5f6"
+LINE_BLUE, RING_BLUE = "#46bbe5", "#6cc2e3"          # onderbalk en ronde knoppen
+OK, WARN, CHIP = "#45b549", "#e5534b", "#eeeff0"
 PLAYER_COLORS = {1: "#29a8e0", 2: "#e5534b", 3: "#45b549", 4: "#efaa1f"}
 FONT = "Helvetica"          # wordt bij het starten gekozen (zie pick_fonts)
 FONT_R = "Helvetica"        # rond lettertype voor titels en klok
@@ -252,6 +255,111 @@ def _round_alpha(w, h, r, inset=1.5):
     return b"".join(rows)
 
 
+# ------------------------------------------------- gestreepte achtergrond
+# Het Wii-menu heeft een lichtgrijze achtergrond met fijne horizontale
+# strepen: een paar regels egaal, dan kort iets lichter. Elk canvas op de
+# achtergrond tekent hetzelfde patroon, verschoven naar zijn eigen plek in het
+# venster, zodat de strepen overal naadloos doorlopen.
+
+_STRIPE = {"p": 7}           # periode in pixels (schaalt mee)
+_STRIPE_TILES, _STRIPE_IMGS = {}, {}
+STRIPED = []                 # canvassen met strepen als achtergrond
+
+
+def set_stripe_scale(s):
+    _STRIPE["p"] = max(4, round(7 * s))
+    _STRIPE_IMGS.clear()
+
+
+def stripe_rgb(y):
+    """Kleur van regel y (venstercoördinaten) van het streeppatroon."""
+    p = _STRIPE["p"]
+    u = (y % p) / p
+    d = abs(u - 0.7)
+    d = min(d, 1 - d)                        # rondlopend
+    t = max(0.0, 1 - d / 0.3) ** 1.5         # korte, zachte lichte streep
+    return tuple(round(a + (b - a) * t) for a, b in zip(STRIPE_LO, STRIPE_HI))
+
+
+def stripe_hex(y):
+    return "#%02x%02x%02x" % stripe_rgb(y)
+
+
+def stripe_image(w, h, y0):
+    """Plaatje w x h met strepen; bovenste regel = vensterregel y0."""
+    p = _STRIPE["p"]
+    key = (w, h, y0 % p, p)
+    if key not in _STRIPE_IMGS:
+        if len(_STRIPE_IMGS) > 60:           # tijdens slepen niet eindeloos bewaren
+            _STRIPE_IMGS.clear()
+        tkey = (p, y0 % p)
+        if tkey not in _STRIPE_TILES:
+            tile = tk.PhotoImage(width=32, height=p)
+            for i in range(p):
+                tile.put(stripe_hex(y0 + i), to=(0, i, 32, i + 1))
+            _STRIPE_TILES[tkey] = tile
+        img = tk.PhotoImage(width=w, height=h)
+        img.tk.call(img, "copy", _STRIPE_TILES[tkey], "-to", 0, 0, w, h)   # tegelen
+        _STRIPE_IMGS[key] = img
+    return _STRIPE_IMGS[key]
+
+
+def window_y(widget):
+    """y van een widget binnen het venster."""
+    y = 0
+    while widget.master is not None:
+        y += widget.winfo_y()
+        widget = widget.master
+    return y
+
+
+def striped(c):
+    """Geef canvas c de gestreepte achtergrond (ook na verplaatsen/vergroten)."""
+    STRIPED.append(c)
+    c.bind("<Configure>", lambda e: paint_stripes(c), add="+")
+    return c
+
+
+def paint_stripes(c, force=False):
+    try:
+        w, h = c.winfo_width(), c.winfo_height()
+        y0 = window_y(c)
+    except tk.TclError:
+        return
+    if w < 2 or h < 2:
+        return False                         # nog niet op zijn plek
+    key = (w, h, y0 % _STRIPE["p"], _STRIPE["p"])
+    items = c.find_withtag("stripes")
+    if not force and items and getattr(c, "_stripe_key", None) == key:
+        return True
+    c._stripe_key = key
+    img = c._stripe_img = stripe_image(w, h, y0)   # referentie houden (cache kan legen)
+    if items:
+        c.itemconfig(items[0], image=img)
+        c.coords(items[0], 0, 0)
+    else:
+        c.create_image(0, 0, anchor="nw", image=img, tags="stripes")
+    c.tag_lower("stripes")
+    hook = getattr(c, "on_stripes", None)
+    if hook:
+        hook(y0)
+    return True
+
+
+def paint_all_stripes(tries=20):
+    """Alle strepen (opnieuw) leggen; nieuwe widgets die nog geen maat hebben
+    krijgen ze iets later."""
+    STRIPED[:] = [c for c in STRIPED if c.winfo_exists()]
+    waiting = [c for c in STRIPED if paint_stripes(c) is False]
+    if waiting and tries:
+        STRIPED[0].after(50, paint_all_stripes, tries - 1)
+
+
+def stripe_canvas(parent, **kw):
+    """Canvas als container (pack erin) met strepen als achtergrond."""
+    return striped(tk.Canvas(parent, bg=BG, highlightthickness=0, bd=0, **kw))
+
+
 def make_static(w, h, frames=10, r=0):
     """Ruis zoals een leeg Wii-kanaal: licht, zacht grijs, laag contrast,
     fijne korrel die iets in de breedte is uitgerekt, met lichte scanlijnen
@@ -297,17 +405,17 @@ def _segment(x1, y1, x2, y2, t):
 
 
 class SegmentDigit:
-    """Dun, hol segmentcijfer zoals de klok in het Wii-menu."""
+    """Grijs segmentcijfer zoals de klok in het Wii-menu."""
 
-    def __init__(self, c, x, y, w=20, h=38, t=5, color="#9B9B9B"):
-        g, m = 2, y + h / 2
+    def __init__(self, c, x, y, w=20, h=38, t=5, color="#939393"):
+        g, m = 2.5, y + h / 2
         coords = {"a": (x + g, y, x + w - g, y), "g": (x + g, m, x + w - g, m),
                   "d": (x + g, y + h, x + w - g, y + h),
                   "f": (x, y + g, x, m - g), "b": (x + w, y + g, x + w, m - g),
                   "e": (x, m + g, x, y + h - g), "c": (x + w, m + g, x + w, y + h - g)}
         self.c = c
-        self.items = {k: c.create_polygon(_segment(*v, t), fill="#9B9B9B",
-                                          outline=color, width=1.4)
+        self.items = {k: c.create_polygon(_segment(*v, t), fill="#a7a7a7",
+                                          outline=color, width=1.2)
                       for k, v in coords.items()}
 
     def set(self, ch):
@@ -335,6 +443,9 @@ class FlatButton(tk.Canvas):
         self.bind("<Button-1>", lambda e: command())
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
+        self._striped = parent.cget("bg") == BG       # staat op de achtergrond
+        if self._striped:
+            striped(self)
         self._draw()
 
     def _set_hover(self, on):
@@ -353,6 +464,8 @@ class FlatButton(tk.Canvas):
                    outline=outline, width=2 if self._hover else 1.5)
         self.create_text(w / 2 + 2, h / 2 + 2 + text_dy(f), text=self._text,
                          fill=self.fg, font=f, anchor="center")
+        if self._striped:
+            paint_stripes(self, force=True)
 
     def config(self, cnf=None, **kw):
         changed = False
@@ -370,6 +483,113 @@ class FlatButton(tk.Canvas):
     def set_bg(self, bg, fg=TEXT):
         self.base, self.fg = bg, fg
         self._draw()
+
+
+class TextLabel(tk.Canvas):
+    """Tekst rechtstreeks op de gestreepte achtergrond (een tk.Label zou een
+    egaal vlak geven)."""
+    all = []
+
+    def __init__(self, parent, text="", fg=TEXT, font=None):
+        super().__init__(parent, bg=BG, highlightthickness=0, bd=0)
+        self._text, self._fg, self._font = text, fg, font or F(12)
+        TextLabel.all.append(self)
+        striped(self)
+        self._draw()
+
+    @classmethod
+    def redraw_all(cls):
+        cls.all = [t for t in cls.all if t.winfo_exists()]
+        for t in cls.all:
+            t._draw()
+
+    def _draw(self):
+        f = self._font
+        w, h = max(1, f.measure(self._text)) + 2, f.metrics("linespace")
+        if (int(self.cget("width")), int(self.cget("height"))) != (w, h):
+            tk.Canvas.configure(self, width=w, height=h)
+        items = self.find_withtag("txt")
+        if items:
+            self.itemconfig(items[0], text=self._text, fill=self._fg, font=f)
+            self.coords(items[0], 1, 0)
+        else:
+            self.create_text(1, 0, anchor="nw", text=self._text, fill=self._fg,
+                             font=f, tags="txt")
+
+    def config(self, cnf=None, text=None, fg=None, **kw):
+        if text is not None:
+            self._text = text
+        if fg is not None:
+            self._fg = fg
+        if cnf or kw:
+            tk.Canvas.configure(self, cnf, **kw)
+        self._draw()
+
+    configure = config
+
+
+class Slider(tk.Canvas):
+    """Schuifje in Wii-stijl: blauwe pilbaan met een witte knop."""
+    all = []
+
+    def __init__(self, parent, value, command, length=140):
+        super().__init__(parent, bg=BG, highlightthickness=0, bd=0, cursor=CURSOR[0])
+        self.value, self.command, self.length = value, command, length
+        Slider.all.append(self)
+        striped(self)
+        self.bind("<Button-1>", self._drag)
+        self.bind("<B1-Motion>", self._drag)
+        self._draw()
+
+    @classmethod
+    def redraw_all(cls):
+        cls.all = [b for b in cls.all if b.winfo_exists()]
+        for b in cls.all:
+            b._draw()
+
+    def _geom(self):
+        s = SCALE[0]
+        r = 9 * s
+        return s, r, r + 2, self.length * s + r + 2
+
+    def _draw(self):
+        s, r, x0, x1 = self._geom()
+        h = 2 * r + 4
+        tk.Canvas.configure(self, width=x1 + r + 2, height=h)
+        self.delete("knob", "track")
+        y = h / 2
+        round_rect(self, x0, y - 4 * s, x1, y + 4 * s, 4 * s, fill=CHIP, outline=EDGE,
+                   tags="track")
+        x = x0 + (x1 - x0) * self.value
+        round_rect(self, x0, y - 4 * s, x, y + 4 * s, 4 * s, fill=ACCENT_SOFT,
+                   outline=RING_BLUE, tags="track")
+        self.create_oval(x - r, y - r, x + r, y + r, fill=WHITE, outline=RING_BLUE,
+                         width=2 * s, tags="knob")
+        paint_stripes(self, force=True)
+
+    def _drag(self, event):
+        s, r, x0, x1 = self._geom()
+        self.value = max(0.0, min(1.0, (event.x - x0) / (x1 - x0)))
+        self._draw()
+        self.command(self.value)
+
+
+class MenuButton(FlatButton):
+    """Pilknop die een keuzelijst opent (in plaats van tk.OptionMenu)."""
+
+    def __init__(self, parent, value, choices, command, **kw):
+        self._choices, self._cb = list(choices), command
+        super().__init__(parent, value + "  ▾", self._open, **kw)
+        self.menu = tk.Menu(self, tearoff=False, font=F(12))
+        for choice in self._choices:
+            self.menu.add_command(label=choice, command=lambda c=choice: self._pick(c))
+
+    def _open(self):
+        self.menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+
+    def _pick(self, choice):
+        self.config(text=choice + "  ▾")
+        self._cb(choice)
 
 
 class Chip:
@@ -413,7 +633,6 @@ class Card:
         c = self.c = tk.Canvas(parent, width=self.W, height=self.H, bg=BG,
                                highlightthickness=0)
         x1, y1, x2, y2 = self.T
-        round_rect(c, *self.T, self.R, fill=CARD, outline="")
         c.create_text(22, 30, text=f"Speler {player}", anchor="w",
                       fill=TEXT, font=F(18))
         self.status = c.create_text(22, 54, anchor="w", font=F(11))
@@ -469,11 +688,13 @@ class Card:
                       font=F(17), tags="pill")
         c.create_text(cx, cy + 14, text="druk op 1 + 2", fill="#a7aeb5",
                       font=F(11), tags="pill")
-        # rand en blauwe hover-gloed
-        round_rect(c, *self.T, self.R, fill="", outline="#c9ced3", width=3,
-                   tags="frame")
-        round_rect(c, self.T[0] + 2, self.T[1] + 2, self.T[2] - 2, self.T[3] - 2,
-                   self.R - 2, fill="", outline=WHITE, width=1, tags="frame")
+        # rand zoals de Wii-kanalen: donkergrijze lijn die naar binnen toe
+        # zacht wit wordt, met een lichte schaduw erbuiten
+        for d, col, wd in ((-1.2, "#d4d5d7", 1.2), (0, "#b3b4b6", 1.6),
+                           (1.4, "#c6c7c9", 1.4), (2.6, "#dadbdc", 1.2),
+                           (3.7, "#ececed", 1.1)):
+            round_rect(c, self.T[0] + d, self.T[1] + d, self.T[2] - d, self.T[3] - d,
+                       self.R - d, fill="", outline=col, width=wd, tags="frame")
         self.glow = round_rect(c, *self.T, self.R, fill="", outline=ACCENT,
                                width=4, state="hidden")
         self._hover = False
@@ -492,13 +713,32 @@ class Card:
         nx = ny = round(self.T[0] * s)
         c.coords(self.noise, nx, ny)
         nw, nh = round((self.T[2] - self.T[0]) * s), round((self.T[3] - self.T[1]) * s)
-        corners = app.corner_images(s)
-        k = corners[0].width()
-        for img, (x, y) in zip(corners, ((nx, ny), (nx + nw - k, ny),
-                                         (nx, ny + nh - k), (nx + nw - k, ny + nh - k))):
-            c.create_image(x, y, anchor="nw", image=img, tags="corner")
+        # witte tegel met een heel licht verloop naar onder (onder alles)
+        tile = c.create_image(nx, ny, anchor="nw", image=app.tile_image(s), tags="tile")
+        c.tag_lower(tile)
+        self._noise_box = (nx, ny, nw, nh)
+        self._corner_key = None
+        self._corner_items = [c.create_image(0, 0, anchor="nw", tags="corner")
+                              for _ in range(4)]
         c.tag_raise("frame")
         c.tag_raise(self.glow)
+        c.on_stripes = self._place_corners
+        striped(c)
+
+    def _place_corners(self, y0):
+        """Hoekstukjes in de streepkleur van de plek waar de tegel staat, zodat
+        de ruis rond wordt afgesneden en de strepen doorlopen."""
+        nx, ny, nw, nh = self._noise_box
+        corners = self.app.corner_images(self.s, y0 + ny, y0 + ny + nh)
+        if corners is self._corner_key:
+            return
+        self._corner_key = corners
+        k = corners[0].width()
+        for item, img, (x, y) in zip(self._corner_items, corners,
+                                     ((nx, ny), (nx + nw - k, ny),
+                                      (nx, ny + nh - k), (nx + nw - k, ny + nh - k))):
+            self.c.itemconfig(item, image=img)
+            self.c.coords(item, x, y)
 
     def _cfg(self, item, **kw):
         """itemconfig, maar alleen als er echt iets verandert (scheelt CPU)."""
@@ -622,8 +862,11 @@ class Card:
 
 
 class BottomBar:
-    """Grijze onderbalk met klok in het midden en twee ronde knoppen."""
-    H = 120
+    """Onderbalk zoals in het Wii-menu: grijs paneel met een blauwe lijn die in
+    het midden omlaag buigt, de klok daarboven op de strepen, de datum eronder
+    en links/rechts een ronde knop in een uitgesleten gootje."""
+    H = 140
+    TOP, DIP = 30, 78                    # hoogte van de lijn aan de zijkant / in het midden
 
     def __init__(self, parent, app):
         self.app = app
@@ -631,49 +874,82 @@ class BottomBar:
         self.hover = None
         self._clock = None
         self.s = 1.0
-        self.c = tk.Canvas(parent, height=self.H, bg=BG, highlightthickness=0)
-        self.c.bind("<Configure>", lambda e: self.draw(e.width))
+        self.c = striped(tk.Canvas(parent, height=self.H, bg=BG, highlightthickness=0))
+        self.c.bind("<Configure>", lambda e: self.draw(e.width), add="+")
 
     def set_scale(self, s):
         self.s = s
         self.c.config(height=round(self.H * s))
         self.draw(self.c.winfo_width())
 
+    def _curve(self, w, dy=0.0):
+        t, d = self.TOP + dy, self.DIP + dy
+        return [-5, t, 120, t, 205, t, 300, d, 390, d,
+                w - 390, d, w - 300, d, w - 205, t, w - 120, t, w + 5, t]
+
     def draw(self, width):
         c, H, s = self.c, self.H, self.s
         w = width / s                        # tekenen op basismaat, daarna schalen
+        if getattr(self, "_drawn", None) == (width, s):
+            return
+        self._drawn = (width, s)
         c.delete("all")
-        top = [0, 34, 150, 34, 215, 34, 265, 66, 330, 66,
-               w - 330, 66, w - 265, 66, w - 215, 34, w - 150, 34, w, 34]
-        c.create_polygon([0, H, 0, H] + top + [w, H, w, H], smooth=True,
-                         fill=PANEL, outline="")
-        c.create_line(top, smooth=True, fill=ACCENT_SOFT, width=3)
-        c.create_line([x + (0 if i % 2 == 0 else 3) for i, x in enumerate(top)],
-                      smooth=True, fill=WHITE, width=1)
-        dx = w / 2 - 58
-        self.digits = [SegmentDigit(c, dx + x, 8) for x in (0, 28, 68, 96)]
-        self.colon = [c.create_oval(w / 2 - 3, y, w / 2 + 3, y + 6,
-                                    fill="#9B9B9B", outline="#9B9B9B")
-                      for y in (17, 33)]
+        # paneel: lavendelgrijs verloop in smalle banen (met lichte streepjes)
+        step, n = 7, int((H - self.TOP) / 7) + 1
+        lo, hi = (201, 202, 208), (214, 216, 222)
+        for k in range(n):
+            t = k / max(1, n - 1)
+            col = "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(lo, hi))
+            c.create_polygon([-5, H + 5] + self._curve(w, k * step) + [w + 5, H + 5],
+                             smooth=True, fill=col, outline="")
+        c.create_line(self._curve(w, 2.6), smooth=True, fill="#b6babe", width=1.6)
+        c.create_line(self._curve(w, -2.4), smooth=True, fill="#f6f7f8", width=1.6)
+        c.create_line(self._curve(w), smooth=True, fill=LINE_BLUE, width=3.4)
+        # klok boven de bocht, op de strepen
+        dx = w / 2 - 70
+        self.digits = [SegmentDigit(c, dx + x, 14, w=24, h=42, t=6)
+                       for x in (0, 34, 82, 116)]
+        self.colon = [c.create_oval(w / 2 - 3.2, y, w / 2 + 3.2, y + 6.4,
+                                    fill="#a3a3a3", outline="#929292", width=1)
+                      for y in (24, 44)]
         self.time_id = True
-        self.date_id = c.create_text(w / 2, 92, font=F(17), fill="#6d747c")
+        f = F(22, "bold")
+        self.date_id = c.create_text(w / 2, 111 + base_dy(f), font=f, fill="#7b7b7d")
         self._clock = None
-        self._button("restart", 82, "↻", self.app.restart)
-        self._button("stop", w - 82, "■", self.app.stop_all)
-        self.label_l = c.create_text(132, 96, anchor="w", font=F(11, "bold"))
-        c.create_text(w - 132, 96, anchor="e", text="Stop alles",
+        self._button("restart", 92, "↻", self.app.restart, left=True)
+        self._button("stop", w - 92, "■", self.app.stop_all, left=False)
+        self.label_l = c.create_text(148, 124, anchor="w", font=F(11, "bold"))
+        c.create_text(w - 148, 124, anchor="e", text="Stop alles",
                       fill=DIM, font=F(11, "bold"))
         scale_canvas(c, s)
+        paint_stripes(c, force=True)
         self.paint()
         self.tick()
 
-    def _button(self, tag, x, icon, command):
-        c, y, r = self.c, 70, 38
-        c.create_oval(x - r - 4, y - r - 4, x + r + 4, y + r + 4, fill="#e9edf0",
-                      outline="#cfd5da", width=1, tags=(tag,))
-        c.create_oval(x - r, y - r, x + r, y + r, fill=WHITE, outline=ACCENT_SOFT,
+    def _button(self, tag, x, icon, command, left):
+        c, y, r = self.c, 84, 38
+        # gootje vanaf de rand naar de knop
+        x0, x1 = (-30, x) if left else (x, x + 400)
+        round_rect(c, x0, y - r * 0.78, x1, y + r * 0.78, r * 0.78, fill="#c9cad0",
+                   outline="#dcdde2", width=1.5)
+        c.create_oval(x - r - 9, y - r - 9, x + r + 9, y + r + 9, fill="#cbccd2",
+                      outline="#e2e3e7", width=2)
+        c.create_oval(x - r - 4, y - r - 4, x + r + 4, y + r + 4, fill="",
+                      outline="#bfc0c6", width=1)
+        # knop: lichtgrijs met een zacht verloop (licht linksboven)
+        for i in range(7):
+            k = i / 6
+            v = round(220 + 22 * k)
+            rr = r * (1 - 0.55 * k)
+            cx, cy = x - 0.25 * r * k, y - 0.32 * r * k
+            c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, fill="#%02x%02x%02x" % (v, v, v + 2),
+                          outline="", tags=(tag,))
+        c.create_oval(x - r, y - r, x + r, y + r, fill=ACCENT, outline="",
+                      state="hidden", tags=(tag, tag + "_lit"))
+        c.create_oval(x - r, y - r, x + r, y + r, fill="", outline=RING_BLUE,
                       width=3, tags=(tag, tag + "_ring"))
-        c.create_text(x, y + base_dy(F(26)), text=icon, font=F(26),
+        f = F(26, "bold")
+        c.create_text(x, y + base_dy(f), text=icon, font=f,
                       tags=(tag, tag + "_icon"))
         c.tag_bind(tag, "<Button-1>", lambda e: command())
         c.tag_bind(tag, "<Enter>", lambda e: self._set_hover(tag))
@@ -692,10 +968,10 @@ class BottomBar:
         c = self.c
         for tag in ("restart", "stop"):
             lit = tag == "restart" and self.new_version
-            c.itemconfig(tag + "_ring", fill=ACCENT if lit else WHITE,
-                         outline=ACCENT if self.hover == tag else ACCENT_SOFT,
-                         width=4 if self.hover == tag else 3)
-            c.itemconfig(tag + "_icon", fill=WHITE if lit else "#8f979f")
+            c.itemconfig(tag + "_lit", state="normal" if lit else "hidden")
+            c.itemconfig(tag + "_ring", outline=ACCENT if self.hover == tag else RING_BLUE,
+                         width=(4 if self.hover == tag else 3) * self.s)
+            c.itemconfig(tag + "_icon", fill=WHITE if lit else "#a2a3a6")
         if hasattr(self, "label_l"):
             c.itemconfig(self.label_l, text="Nieuwe versie – herstart"
                          if self.new_version else "Herstart  (⌘R)",
@@ -724,12 +1000,13 @@ class Sidebar:
 
     def __init__(self, parent, app):
         self.app = app
-        f = self.frame = tk.Frame(parent, bg=CARD, width=self.W, height=self.H,
-                                  highlightthickness=3, highlightbackground=EDGE,
-                                  highlightcolor=EDGE)
-        f.pack_propagate(False)
+        # ronde witte tegel (zelfde rand als de kanalen) met de inhoud erin
+        self.frame = stripe_canvas(parent, width=self.W, height=self.H)
+        f = self.inner = tk.Frame(self.frame, bg=CARD)
+        self._win = self.frame.create_window(0, 0, anchor="nw", window=f)
+        self._draw_tile(1.0, self.W)
         tabs = tk.Frame(f, bg=CARD)
-        tabs.pack(fill="x", padx=16, pady=(14, 8))
+        tabs.pack(fill="x", padx=4, pady=(2, 8))
         self.tab_labels = {}
         for name in ("Geluiden", "Triggers"):
             lab = tk.Label(tabs, text=name, bg=CARD, font=F(16),
@@ -742,16 +1019,34 @@ class Sidebar:
         self.names, self._lines = [], None
         self.show("Geluiden")
 
+    def _draw_tile(self, s, width):
+        c, h = self.frame, round(self.H * s)
+        c.config(width=width, height=h)
+        c.delete("tile")
+        x1, y1, x2, y2 = 5 * s, 5 * s, width - 5 * s, h - 5 * s
+        r = Card.R * s
+        round_rect(c, x1, y1, x2, y2, r, fill=CARD, outline="", tags="tile")
+        for d, col, wd in ((-1.2, "#d4d5d7", 1.2), (0, "#b3b4b6", 1.6),
+                           (1.4, "#c6c7c9", 1.4), (2.6, "#dadbdc", 1.2),
+                           (3.7, "#ececed", 1.1)):
+            d, wd = d * s, wd * s
+            round_rect(c, x1 + d, y1 + d, x2 - d, y2 - d, r - d, fill="",
+                       outline=col, width=wd, tags="tile")
+        pad = round(14 * s)                   # binnen de ronde hoeken blijven
+        c.coords(self._win, pad, pad)
+        c.itemconfig(self._win, width=width - 2 * pad, height=h - 2 * pad)
+        paint_stripes(c, force=True)
+
     def resize(self, s, extra=0):
         width = round(self.W * s + extra)
-        self.frame.config(width=width, height=round(self.H * s))
-        self.msg.config(wraplength=width - 40)
+        self._draw_tile(s, width)
+        self.msg.config(wraplength=width - round(40 * s))
 
     def show(self, name):
         for n, page in self.pages.items():
             page.pack_forget()
             self.tab_labels[n].config(fg=ACCENT if n == name else DIM)
-        self.pages[name].pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        self.pages[name].pack(fill="both", expand=True, padx=4, pady=(0, 2))
 
     # -- geluiden
     def _sounds_page(self, parent):
@@ -931,6 +1226,7 @@ class App:
         tx1, ty1, tx2, ty2 = Card.T
         self._static_job = None
         self._corners = {}
+        self._tiles = {}
         self.static_scales = ruis_scales()
         self.load_static(1.0)
 
@@ -943,15 +1239,19 @@ class App:
                                on_change=self._library_changed)
         self.triggers = Triggers(TRIGGER_FILE)
 
+        # gestreepte achtergrond achter alles
+        self.backdrop = stripe_canvas(self.root)
+        self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
+        tk.Misc.lower(self.backdrop)              # widget (niet een canvas-item) omlaag
+
         # kop
-        head = tk.Frame(self.root, bg=BG)
+        head = self.head = stripe_canvas(self.root)
         head.pack(fill="x", padx=24, pady=(20, 4))
-        tk.Label(head, text="Wiimote Hub", bg=BG, fg=TEXT,
-                 font=F(26)).pack(side="left")
+        TextLabel(head, "Wiimote Hub", TEXT, F(26)).pack(side="left")
         self.fs_btn = FlatButton(head, "⛶ Volledig scherm", self.toggle_fullscreen,
                                  size=11)
         self.fs_btn.pack(side="right", padx=(12, 0))
-        self.info = tk.Label(head, bg=BG, fg=DIM, font=F(12))
+        self.info = TextLabel(head, "", DIM, F(12))
         self.info.pack(side="right", padx=4)
         self._code_sig = self._code_signature()
         self.root.bind_all("<Command-r>", lambda e: self.restart())
@@ -961,23 +1261,14 @@ class App:
         self.root.bind_all("<Escape>", lambda e: self.toggle_fullscreen(False))
 
         # balk: formaat, volume, afspelen
-        bar = tk.Frame(self.root, bg=BG)
+        bar = self.bar = stripe_canvas(self.root)
         bar.pack(fill="x", padx=24, pady=(4, 12))
-        tk.Label(bar, text="Formaat", bg=BG, fg=DIM,
-                 font=F(11, "bold")).pack(side="left")
-        self.fmt_var = tk.StringVar(value=self.cur_fmt)
-        opt = tk.OptionMenu(bar, self.fmt_var, *FORMATS, command=self._format_changed)
-        opt.configure(bg=BG, highlightthickness=0)
-        opt.pack(side="left", padx=(4, 0))
-        tk.Label(bar, text="Volume", bg=BG, fg=DIM,
-                 font=F(11, "bold")).pack(side="left", padx=(18, 4))
-        vol = tk.Scale(bar, from_=0, to=100, orient="horizontal", length=140,
-                       bg=BG, fg=TEXT, troughcolor=ACCENT_SOFT, highlightthickness=0,
-                       activebackground=ACCENT, sliderrelief="flat", bd=0,
-                       showvalue=False,
-                       command=lambda v: setattr(self, "cur_vol", float(v) / 100))
-        vol.set(int(self.cur_vol * 100))
-        vol.pack(side="left")
+        TextLabel(bar, "Formaat", DIM, F(11, "bold")).pack(side="left")
+        MenuButton(bar, self.cur_fmt, FORMATS, self._format_changed,
+                   size=11).pack(side="left", padx=(6, 0))
+        TextLabel(bar, "Volume", DIM, F(11, "bold")).pack(side="left", padx=(18, 4))
+        Slider(bar, self.cur_vol,
+               lambda v: setattr(self, "cur_vol", v)).pack(side="left")
         FlatButton(bar, "▶ Speel op alle", lambda: self.play_selected(
             self.manager.connected()), bg=ACCENT, fg=WHITE).pack(side="right")
 
@@ -986,7 +1277,7 @@ class App:
         self.bottom.c.pack(fill="x", side="bottom")
 
         # kaarten + zijpaneel (midden van het venster)
-        row = self.row = tk.Frame(self.root, bg=BG)
+        row = self.row = stripe_canvas(self.root)
         row.pack(padx=14, pady=(0, 6), expand=True)
         self.cards = []
         for p in range(1, MAX_PLAYERS + 1):
@@ -1058,6 +1349,7 @@ class App:
             for card in self.cards:
                 card.c.pack_configure(padx=gaps[1])
             self.sidebar.frame.pack_configure(padx=(gaps[1] + 4, gaps[1]))
+        self.root.after_idle(paint_all_stripes)     # strepen op hun nieuwe plek
 
     def load_static(self, s):
         """Ruis voor schaal s: de kleinste kant-en-klare GIF uit 'beeldmateriaal'
@@ -1097,35 +1389,54 @@ class App:
             return
         self._static_job = self.root.after(5, self._load_next, path, i + RUIS_STEP, w, h)
 
-    def corner_images(self, s):
-        """Vier hoekstukjes in de achtergrondkleur die de ruis rond afsnijden."""
-        if s in self._corners:
-            return self._corners[s]
+    def corner_images(self, s, y_top, y_bottom):
+        """Vier hoekstukjes in de streepkleur die de ruis rond afsnijden.
+        y_top/y_bottom: vensterregel van de boven- en onderrand van de ruis."""
+        p = _STRIPE["p"]
+        key = (s, p, y_top % p, y_bottom % p)
+        if key in self._corners:
+            return self._corners[key]
         r = Card.R * s
         k = math.ceil(r) + 1
-        bg = bytes(int(BG[i:i + 2], 16) for i in (1, 3, 5))
-        rows = []
-        for y in range(k):
-            row = bytearray()
-            for x in range(k):
-                d = math.hypot(r - (x + 0.5), r - (y + 0.5))
-                a = max(0.0, min(1.0, d - (r - 1.5))) if (x < r and y < r) else 0.0
-                row += bg + bytes([round(a * 255)])
-            rows.append(bytes(row))
-        tl = rows
-        variants = [tl,
-                    [bytes(b"".join(r[i:i + 4] for i in range(len(r) - 4, -4, -4))) for r in tl],
-                    tl[::-1]]
-        variants.append([bytes(b"".join(r[i:i + 4] for i in range(len(r) - 4, -4, -4)))
-                         for r in tl[::-1]])
-        self._corners[s] = [tk.PhotoImage(data=_png(k, k, b"".join(v)), format="png")
-                            for v in variants]
-        return self._corners[s]
+        alpha = [[round(255 * max(0.0, min(1.0, math.hypot(r - (x + 0.5), r - (y + 0.5))
+                                             - (r - 1.5)))) if (x < r and y < r) else 0
+                  for x in range(k)] for y in range(k)]
+        images = []
+        for flip_x, bottom in ((False, False), (True, False), (False, True), (True, True)):
+            rows = []
+            for y in range(k):
+                ay = alpha[k - 1 - y] if bottom else alpha[y]
+                ay = ay[::-1] if flip_x else ay
+                gy = (y_bottom - k + y) if bottom else (y_top + y)
+                col = bytes(stripe_rgb(gy))
+                rows.append(b"".join(col + bytes([v]) for v in ay))
+            images.append(tk.PhotoImage(data=_png(k, k, b"".join(rows)), format="png"))
+        if len(self._corners) > 40:
+            self._corners.clear()
+        self._corners[key] = images
+        return images
+
+    def tile_image(self, s):
+        """Witte tegel (ronde hoeken) die van boven naar onder heel licht grijzer wordt."""
+        if s not in self._tiles:
+            tx1, ty1, tx2, ty2 = Card.T
+            w, h = round((tx2 - tx1) * s), round((ty2 - ty1) * s)
+            alpha = _round_alpha(w, h, Card.R * s)
+            px = bytearray(w * h * 4)
+            for y in range(h):
+                v = round(255 - 7 * (y / max(1, h - 1)) ** 1.5)
+                px[y * w * 4:(y + 1) * w * 4] = bytes((v, v, v, 0)) * w
+            px[3::4] = alpha
+            self._tiles[s] = tk.PhotoImage(data=_png(w, h, bytes(px)), format="png")
+        return self._tiles[s]
 
     def apply_scale(self, s):
         self.s = s
         set_font_scale(s)
+        set_stripe_scale(s)
         FlatButton.redraw_all()
+        TextLabel.redraw_all()
+        Slider.redraw_all()
         tx1, ty1, tx2, ty2 = Card.T
         self.load_static(s)
         for card in self.cards:                   # tegels opnieuw opbouwen
@@ -1139,6 +1450,7 @@ class App:
             self.cards.append(card)
         self._gaps = None
         self.bottom.set_scale(s)
+        self.root.after_idle(paint_all_stripes)
 
     def _fade(self, alpha):
         try:
@@ -1185,7 +1497,10 @@ class App:
         self.sidebar.message(text.strip(), WARN if skipped and not added else DIM)
 
     def open_folder(self):
-        subprocess.run(["open", SOUND_DIR], check=False)
+        if sys.platform == "win32":
+            os.startfile(SOUND_DIR)                     # noqa: S606 – Verkenner openen
+        else:
+            subprocess.run(["open", SOUND_DIR], check=False)
 
     # -- geluid
     def _format_changed(self, fmt):
