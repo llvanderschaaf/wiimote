@@ -28,14 +28,18 @@ AUDIO_EXT = {".wav", ".aif", ".aiff", ".aifc", ".mp3", ".m4a", ".aac", ".caf",
 VIDEO_EXT = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
 MEDIA_EXT = AUDIO_EXT | VIDEO_EXT
 
-CODEC_VERSION = 2          # ophogen als omzetten/coderen verandert: cache wordt vernieuwd
+CODEC_VERSION = 3          # ophogen als omzetten/coderen verandert: cache wordt vernieuwd
 
 # Het speakertje speelt vrijwel niets onder ~350 Hz: dat weghalen geeft ruimte aan
 # de rest. Daarna zacht comprimeren, zodat de stillere stukken luider klinken.
+# Let op: te hard comprimeren maakt van alles een "blokgolf" en dat klinkt krakerig.
 HIGHPASS_HZ = 350
 COMP_THRESHOLD_DB = -20    # ten opzichte van de piek
 COMP_RATIO = 4
-COMP_RELEASE = 0.08        # s
+COMP_ATTACK = 0.003        # s; 0 = direct, maar dat vervormt elke golf (kraak)
+COMP_RELEASE = 0.12        # s
+PEAK = 26000               # doelpiek; ruimte laten zodat de ADPCM-decoder niet afkapt
+INTERMEDIATE = 8           # omzetters leveren rate*8 Hz, daarna zelf netjes omlaag
 FADE_IN, FADE_OUT = 0.005, 0.010   # s, tegen tikken aan begin en eind
 
 # ------------------------------------------------------------------ coderen
@@ -47,7 +51,8 @@ def encode_adpcm(samples):
 
 
 def encode_pcm8(samples):
-    return bytes((s >> 8) & 0xFF for s in samples)
+    """16-bit -> 8-bit signed, afgerond i.p.v. afgekapt (minder ruis/brom)."""
+    return bytes(max(-128, min(127, (s + 128) >> 8)) & 0xFF for s in samples)
 
 
 def fade(samples, rate):
@@ -96,7 +101,8 @@ def _why(tool, e):
 
 
 def to_wav(src, rate, dst):
-    """Audio of video -> mono 16-bit WAV op `rate` Hz."""
+    """Audio of video -> mono 16-bit WAV op `rate` Hz (de .wav-terugval houdt
+    de eigen samplerate; read_wav zet die dan om)."""
     errors = []
     if shutil.which("afconvert"):
         try:
@@ -145,16 +151,51 @@ def read_wav(path, rate):
     else:
         mono = [sum(data[i:i + ch]) // ch for i in range(0, len(data) - ch + 1, ch)]
     if src_rate != rate and mono:
-        ratio = src_rate / rate
-        res = []
-        for i in range(int(len(mono) / ratio)):
-            pos = i * ratio
-            j = int(pos)
-            a = mono[j]
-            b = mono[j + 1] if j + 1 < len(mono) else a
-            res.append(int(a + (b - a) * (pos - j)))
-        mono = res
+        mono = resample(mono, src_rate, rate)
     return mono
+
+
+def resample(x, src_rate, rate, zeros=12):
+    """Hersamplen met een venster-sinc (Blackman). Filtert eerst alles boven
+    ~45% van de nieuwe samplerate weg; lineair interpoleren deed dat niet,
+    waardoor hoge tonen als valse, krakerige tonen terugkwamen (aliasing)."""
+    ratio = src_rate / rate
+    cutoff = 0.45 * min(1.0, 1 / ratio)          # in cycli per bron-sample
+    half = int(math.ceil(zeros / (2 * cutoff)))   # kernbreedte in bron-samples
+    n = len(x)
+    # vaste kern per fractie (256 stapjes), zodat het snel blijft
+    phases = 256
+    kernels = []
+    for ph in range(phases):
+        frac = ph / phases
+        k = []
+        for t in range(-half + 1, half + 1):
+            d = t - frac
+            arg = 2 * cutoff * d
+            sinc = 1.0 if arg == 0 else math.sin(math.pi * arg) / (math.pi * arg)
+            w = d / half
+            win = 0.42 + 0.5 * math.cos(math.pi * w) + 0.08 * math.cos(2 * math.pi * w) \
+                if abs(w) < 1 else 0.0
+            k.append(2 * cutoff * sinc * win)
+        kernels.append(k)
+    out = []
+    for i in range(int(n / ratio)):
+        pos = i * ratio
+        j = int(pos)
+        k = kernels[min(phases - 1, int((pos - j) * phases))]
+        lo = j - half + 1
+        acc = 0.0
+        if lo >= 0 and j + half < n:
+            seg = x[lo:j + half + 1]
+            for a, b in zip(seg, k):
+                acc += a * b
+        else:
+            for m, c in enumerate(k):
+                idx = lo + m
+                if 0 <= idx < n:
+                    acc += x[idx] * c
+        out.append(int(round(acc)))
+    return out
 
 
 def _biquad_highpass(x, rate, freq, q):
@@ -184,17 +225,25 @@ def highpass(x, rate, freq=HIGHPASS_HZ):
 
 def compress(x, rate):
     """Compressor: boven de drempel wordt het niveau COMP_RATIO keer zo klein.
-    Reageert direct op pieken (geen uitschieters), laat langzaam los."""
+    Werkt vooruitkijkend: de versterking zakt al in vóór een piek en verandert
+    geleidelijk (COMP_ATTACK), dus geen uitschieters én geen versterking die
+    binnen één golf op en neer springt (dat gaf de krakerige vervorming)."""
     peak = max((abs(s) for s in x), default=0)
     if not peak:
         return x
     thr = peak * 10 ** (COMP_THRESHOLD_DB / 20)
     rel = math.exp(-1 / (COMP_RELEASE * rate))
     power = 1 - 1 / COMP_RATIO
-    env, out = 0.0, []
+    env, gain = 0.0, []
     for s in x:
         env = max(abs(s), env * rel)
-        out.append(s * (thr / env) ** power if env > thr else s)
+        gain.append((thr / env) ** power if env > thr else 1.0)
+    n, look = len(x), max(1, int(COMP_ATTACK * rate))
+    low = [min(gain[i:i + look + 1]) for i in range(n)]        # alvast omlaag
+    out, acc = [], float(look)                                  # vóór het begin: 1.0
+    for i in range(n):                                          # glad maken
+        acc += low[i] - (low[i - look] if i >= look else 1.0)
+        out.append(x[i] * acc / look)
     return out
 
 
@@ -202,7 +251,7 @@ def speaker_ready(samples, rate):
     """Klaarmaken voor het speakertje: bas eruit, comprimeren, zo luid mogelijk."""
     x = compress(highpass(samples, rate), rate)
     peak = max((abs(s) for s in x), default=0)
-    gain = 30000 / peak if peak else 0           # lo-fi: maximaal volume
+    gain = PEAK / peak if peak else 0
     return [int(round(s * gain)) for s in x]
 
 
@@ -211,7 +260,7 @@ def load_samples(path, rate):
     fd, tmp = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     try:
-        to_wav(path, rate, tmp)
+        to_wav(path, rate * INTERMEDIATE, tmp)
         samples = read_wav(tmp, rate)
     finally:
         if os.path.exists(tmp):
