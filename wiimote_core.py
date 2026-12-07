@@ -428,6 +428,15 @@ class Manager:
         self._reserved = set()
         self.bt = None
         self.bt_note = ""
+        self.win_pairer = None
+        if sys.platform == "win32":
+            try:
+                import wiimote_pair
+                if wiimote_pair.available():
+                    self.win_pairer = wiimote_pair.WindowsPairer(
+                        log=lambda t: print(t, flush=True))
+            except Exception as e:  # noqa: BLE001
+                print(f"· koppelen niet beschikbaar: {e}", flush=True)
         if use_bluetooth:
             try:
                 import wiimote_bt
@@ -490,8 +499,21 @@ class Manager:
                 continue
             self._add(link)
 
+    def can_pair(self):
+        return bool(self.win_pairer or self.bt)
+
+    def pair(self, method="sync"):
+        """Wiimote koppelen zonder pincode te typen (Windows en macOS)."""
+        if self.win_pairer:
+            self.win_pairer.start(method)
+        elif self.bt:
+            self.bt.pair(method)
+
     def status(self):
         """(tekst, probleem?) voor in de interface."""
+        p = self.win_pairer
+        if p and p.status and (p.busy or time.time() < p.show_until):
+            return p.status, p.problem
         if self.bt:
             return self.bt.status, self.bt.problem
         if self.bt_note:
