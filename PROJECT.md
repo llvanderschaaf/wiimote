@@ -53,7 +53,8 @@ passend artefact mag als dat iets duidelijker maakt.
 | `snij_ruis.py` | Snijdt de ruis uit de originele GIF (logo weggeplakt, schoon stuk herhaald) per schaal |
 | `wiimote_hub.py.bak-donker` | Vorige (donkere) versie van het venster, als reservekopie |
 | `wiimote_core.py` | Wiimote-logica, los van de interface: `Wiimote`, `Manager`, `HidTransport`, events, speaker, trillen |
-| `wiimote_bt.py` | macOS: Wiimote zoeken/verbinden zonder koppelen (IOBluetooth via PyObjC) |
+| `wiimote_bt.py` | macOS: Wiimote zoeken/verbinden zonder koppelen (IOBluetooth via PyObjC); ook echt koppelen met zelf gegeven pincode (`Scanner.pair`, zoals Dolphin's WiimotePair) |
+| `wiimote_pair.py` | Koppelen zonder pincode typen. Windows: Bluetooth-API (`bthprops.cpl`, zoals Dolphin): oude halve koppelingen wissen, pincode = eigen BT-adres omgekeerd (sync-knopje) of Wiimote-adres (1+2), HID-dienst aan. Knop **Koppelen** in de hub (rechtsklik = 1+2) |
 | `wiimote_audio.py` | Omzetten (afconvert → avconvert → ffmpeg), klaarmaken voor de speaker (hoogdoorlaat 350 Hz, compressor, in-/uitfaden), ADPCM/PCM-codering, `Library` met cache (`CODEC_VERSION` ophogen = cache vernieuwen) |
 | `wiimote_adpcm.py` | Yamaha-ADPCM: snelle en trellis-codering, decoder volgen, `settle` (decoder terug naar nul) |
 | `geluiden/` | Geluiden en video's voor de bibliotheek |

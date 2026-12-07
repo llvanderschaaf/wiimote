@@ -7,11 +7,17 @@ twee Bluetooth-kanalen van de Wiimote (L2CAP PSM 0x11 en 0x13).
 
 Gebruik: druk op het rode sync-knopje (of 1+2) terwijl de app zoekt.
 Vereist: pip install pyobjc-framework-IOBluetooth
+
+Koppelen (Scanner.pair): echt koppelen met de pincode die macOS vraagt, zoals
+Dolphin's WiimotePair doet (IOBluetoothDevicePair + een paar verborgen
+macOS-functies). Daarna is de Wiimote een gewoon HID-apparaat voor hidapi.
 """
 import queue
 import sys
 import threading
 import time
+
+from wiimote_pair import ONE_TWO, SYNC, pin_bytes
 
 try:
     import IOBluetooth
@@ -60,6 +66,54 @@ if available():
            4: {"type": b"@"}}, ret=b"i")
     _meta(b"IOBluetoothDevice", b"openConnection:withPageTimeout:authenticationRequired:",
           {2: {"type": b"@"}, 3: {"type": b"S"}, 4: {"type": b"Z"}}, ret=b"i")
+    _meta(b"NSObject", b"devicePairingPINCodeRequest:", {2: {"type": b"@"}})
+    _meta(b"NSObject", b"devicePairingFinished:error:",
+          {2: {"type": b"@"}, 3: {"type": b"i"}})
+    _meta(b"NSObject", b"devicePairingConnecting:", {2: {"type": b"@"}})
+
+    class WiimotePairDelegate(NSObject):
+        """Geeft de pincode zelf, zonder dat macOS erom vraagt."""
+
+        def initWithScanner_(self, scanner):
+            self = objc.super(WiimotePairDelegate, self).init()
+            if self is None:
+                return None
+            self.scanner = scanner
+            self.done = False
+            self.error = None
+            self.method = SYNC
+            return self
+
+        def devicePairingConnecting_(self, sender):
+            self.scanner._log("koppelen: verbinding gemaakt, wacht op pincodevraag")
+
+        def devicePairingPINCodeRequest_(self, sender):
+            try:
+                dev = sender.device()
+                if self.method == SYNC:   # sync-knopje: adres van de Mac
+                    addr = IOBluetooth.IOBluetoothHostController.defaultController() \
+                        .addressAsString()
+                else:                     # 1+2: adres van de Wiimote zelf
+                    addr = dev.addressString()
+                pin = pin_bytes(addr)
+                key = int.from_bytes(pin + b"\0\0", "little")
+                # Wat replyPINCode:PINCode: eigenlijk doet, maar zonder er
+                # tekst van te maken (dat verminkt bytes als 0x00) – WiimotePair.
+                coord = objc.lookUpClass("IOBluetoothCoreBluetoothCoordinator") \
+                    .sharedInstance()
+                from Foundation import NSNumber
+                coord.pairPeer_forType_withKey_(
+                    dev.classicPeer(), sender.currentPairingType(),
+                    NSNumber.numberWithUnsignedLongLong_(key))
+                self.scanner._log(f"koppelen: pincode gegeven ({self.method})")
+            except Exception as e:  # noqa: BLE001
+                self.scanner._log(f"koppelen: pincode geven mislukt: {e}")
+                self.error = f"pincode geven mislukt: {e}"
+                self.done = True
+
+        def devicePairingFinished_error_(self, sender, error):
+            self.error = None if error == 0 else io_error(error)
+            self.done = True
 
     class WiimoteChannelDelegate(NSObject):
         def initWithLink_(self, link):
@@ -153,12 +207,28 @@ class Scanner:
         self.running = True
         self.status = "Bluetooth wordt gestart…"
         self.problem = False
+        self.pair_until = 0.0                 # > nu: gevonden Wiimotes koppelen
+        self.pair_method = SYNC
+        self.paired = 0
+        self.hold_until = 0.0                 # koppelresultaat nog even tonen
 
     def start(self):
         threading.Thread(target=self._thread, daemon=True).start()
 
     def stop(self):
         self.running = False
+
+    def pair(self, method=SYNC, seconds=30):
+        """Een tijdje gevonden Wiimotes echt koppelen in plaats van verbinden."""
+        self.pair_method = method if method in (SYNC, ONE_TWO) else SYNC
+        self.pair_until = time.time() + seconds
+        knop = "het rode sync-knopje" if self.pair_method == SYNC else "1+2"
+        self.status, self.problem = f"koppelen: druk nu op {knop}", False
+        self._log(self.status)
+
+    @property
+    def pairing(self):
+        return time.time() < self.pair_until
 
     # -- run loop
     def _pump(self, seconds):
@@ -224,8 +294,9 @@ class Scanner:
             self._log(self.status)
             self._pump(3)
             return
-        self.status = "zoekt via Bluetooth – druk op het rode sync-knopje"
-        self.problem = False
+        if not self.pairing and time.time() > self.hold_until:
+            self.status = "zoekt via Bluetooth – druk op het rode sync-knopje"
+            self.problem = False
         t = time.time()
         while (not delegate.done and not delegate.wiimote_seen
                and time.time() - t < 10 and self.running):
@@ -238,8 +309,49 @@ class Scanner:
         for dev in found:
             if is_wiimote(dev) and f"bt:{dev.addressString()}" not in self.links:
                 name = str(dev.name() or "") or str(dev.addressString())
-                self._log(f"Wiimote gevonden ({name}), verbinden…")
-                self._connect(dev)
+                if self.pairing and not dev.isPaired():
+                    self._log(f"Wiimote gevonden ({name}), koppelen…")
+                    self._pair(dev)
+                elif dev.isPaired() and dev.isConnected():
+                    # gekoppeld en verbonden: hidapi neemt hem over
+                    self._log(f"Wiimote {name} is gekoppeld en verbonden (via HID)")
+                else:
+                    self._log(f"Wiimote gevonden ({name}), verbinden…")
+                    self._connect(dev)
+
+    def _pair(self, dev):
+        delegate = WiimotePairDelegate.alloc().initWithScanner_(self)
+        delegate.method = self.pair_method
+        self._graveyard.append(delegate)      # niet vrijgeven terwijl macOS hem gebruikt
+        pairing = IOBluetooth.IOBluetoothDevicePair.pairWithDevice_(dev)
+        self._graveyard.append(pairing)
+        pairing.setDelegate_(delegate)
+        try:
+            pairing.setUserDefinedPincode_(True)   # altijd ons om de pincode vragen
+        except Exception as e:  # noqa: BLE001
+            self._log(f"koppelen: setUserDefinedPincode niet beschikbaar ({e})")
+        res = pairing.start()
+        if res != 0:
+            self.status, self.problem = f"koppelen starten mislukt: {io_error(res)}", True
+            self._log(self.status)
+            return
+        t = time.time()
+        while not delegate.done and time.time() - t < 25 and self.running:
+            self._pump(0.05)
+        try:
+            pairing.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        if not delegate.done:
+            self.status, self.problem = "koppelen: time-out (Wiimote nog in sync-modus?)", True
+        elif delegate.error:
+            self.status, self.problem = f"koppelen mislukt: {delegate.error}", True
+        else:
+            self.paired += 1
+            self.pair_until = 0.0
+            self.status, self.problem = "Wiimote gekoppeld ✓", False
+        self.hold_until = time.time() + 10
+        self._log(self.status)
 
     def _connect(self, dev):
         link = BTLink(self, dev)

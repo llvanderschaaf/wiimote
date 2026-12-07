@@ -5,7 +5,8 @@ accenten, ronde 'kanaal'-tegels en tv-ruis op lege tegels (alles zelf
 getekend, geen Nintendo-materiaal).
 
 Starten:   dubbelklik 'Wiimote Hub.command'  (of: python3 wiimote_hub.py)
-Koppelen:  druk op 1+2 en koppel via Bluetooth-instellingen.
+Koppelen:  klik op 'Koppelen' en druk op het rode sync-knopje van de Wiimote
+           (rechtsklik = 1+2). De hub geeft zelf de pincode.
 Geluiden:  zet audio- of videobestanden in de map 'geluiden', of sleep ze
            in het venster. Omgezette versies komen in de verborgen map '.cache'.
 Triggers:  koppel events (knoppen, schudden, sensorbar, ...) aan een geluid
@@ -1308,6 +1309,12 @@ class App:
                                use_bluetooth=not os.environ.get("WIIMOTE_NO_BT"))
         print(f"· zoeker gestart (Bluetooth zonder koppelen: "
               f"{'aan' if self.manager.bt else 'uit ' + self.manager.bt_note})", flush=True)
+        if self.manager.can_pair():
+            # klik = rode sync-knopje (aanbevolen), rechtsklik = 1+2
+            self.pair_btn = FlatButton(head, "🔗 Koppelen", self.pair, size=11)
+            self.pair_btn.pack(side="right", padx=(12, 0), before=self.info)
+            for ev in ("<Button-2>", "<Button-3>"):
+                self.pair_btn.bind(ev, lambda e: self.pair("1+2"))
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self._last_scan = 0.0
         self.refresh()
@@ -1591,6 +1598,11 @@ class App:
             card.update(self.manager.remotes.get(card.player))
         self.bottom.tick()
         self.root.after(40, self.refresh)
+
+    def pair(self, method="sync"):
+        """Wiimote koppelen; de hub geeft zelf de pincode."""
+        print(f"· koppelen gestart ({method})", flush=True)
+        self.manager.pair(method)
 
     def quit(self):
         self.triggers.save()
