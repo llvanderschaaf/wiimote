@@ -1,0 +1,379 @@
+"""
+Wiimote -> virtuele PS5-controller (DualSense) die Steam als echte controller ziet.
+
+Werkt via VIIPER (https://github.com/Alia5/VIIPER): een klein programma op een
+Windows- of Linux-pc dat via USB/IP echte USB-controllers nadoet. De hub praat er
+via TCP mee, dus de hub mag ook op een andere computer draaien (bijv. de Mac),
+zolang die de pc via het netwerk kan bereiken.
+
+Per verbonden Wiimote komt er één DualSense bij. Indeling (in Steam Input
+helemaal om te bouwen):
+
+    Wiimote            DualSense            Nunchuk     DualSense
+    A                  Kruis (✕)            stick       linker stick
+    B                  R2 (vol ingedrukt)   C           L1
+    1 / 2              Vierkant / Driehoek  Z           L2 (vol ingedrukt)
+    + / −              Options / Create
+    ⌂                  PS-knop
+    D-pad              D-pad
+    IR-pointer         touchpad (vinger 1 = waar je wijst) en gyro
+    versnelling        accelerometer
+
+    Classic Controller: op dezelfde plek als op een PS-controller
+    (a = Rondje, b = Kruis, x = Driehoek, y = Vierkant, L/R = L2/R2 analoog,
+    ZL/ZR = L1/R1, sticks = sticks).
+
+Gyro: een Wiimote heeft (zonder MotionPlus) geen gyroscoop. Hij wordt nagemaakt:
+met de sensorbar in beeld uit de IR-pointer (draaien/kantelen = beweging van de
+pointer), anders uit de kanteling (versnellingsmeter). Daardoor werkt
+'gyro als muis' in Steam Input gewoon.
+
+Instellingen: steam.json (wordt vanzelf gemaakt).
+"""
+import json
+import math
+import os
+import socket
+import struct
+import threading
+import time
+
+from ir_pointer import FOV_H, IRPointer
+
+DEFAULT_PORT = 3242
+RATE = 125                       # verzonden standen per seconde per controller
+ACCEL_1G = 104                   # ruwe Wiimote-stappen per g (ongeveer)
+FOV_V = 23.0                     # graden, verticale kijkhoek IR-camera
+
+# DualSense (VIIPER-draadformaat, little-endian, 33 bytes):
+#   LX LY RX RY (int8), knoppen (uint32), dpad (uint8), L2 R2 (uint8),
+#   touch1 x,y (uint16) + actief (bool), touch2 idem, gyro xyz (int16), accel xyz (int16)
+INPUT_FMT = "<4bIB2BHH?HH?3h3h"
+FEEDBACK_SIZE = 31
+GYRO_PER_DPS = 16.384
+ACCEL_PER_G = 8192
+TOUCH_W, TOUCH_H = 1920, 1080
+
+DS = {"square": 0x10, "cross": 0x20, "circle": 0x40, "triangle": 0x80,
+      "l1": 0x100, "r1": 0x200, "l2": 0x400, "r2": 0x800,
+      "create": 0x1000, "options": 0x2000, "l3": 0x4000, "r3": 0x8000,
+      "ps": 0x10000, "touch": 0x20000, "mute": 0x40000}
+DPAD = {"↑": 0x01, "↓": 0x02, "←": 0x04, "→": 0x08}
+
+WIIMOTE_MAP = {"A": "cross", "B": "r2", "1": "square", "2": "triangle",
+               "+": "options", "−": "create", "⌂": "ps"}
+NUNCHUK_MAP = {"C": "l1", "Z": "l2"}
+CLASSIC_MAP = {"a": "circle", "b": "cross", "x": "triangle", "y": "square",
+               "L": "l2", "R": "r2", "ZL": "l1", "ZR": "r1",
+               "+": "options", "−": "create", "⌂": "ps"}
+
+DEFAULTS = {
+    "enabled": False,
+    "host": "127.0.0.1",         # adres van de pc waar VIIPER draait
+    "port": DEFAULT_PORT,
+    "pointer_on_right_stick": False,   # IR-pointer ook als rechter stick
+    "stick_up_is_negative": True,      # klopt 'omhoog' niet? zet op false
+    "gyro_sign": [1, 1, 1],            # pitch, yaw, roll omdraaien met -1
+    "accel_sign": [1, 1, 1],
+}
+
+
+class ViiperError(Exception):
+    pass
+
+
+def _request(host, port, line, timeout=3.0):
+    """Eén API-verzoek: tekst + nulbyte, antwoord = JSON, daarna sluit VIIPER."""
+    with socket.create_connection((host, port), timeout) as s:
+        s.sendall(line.encode() + b"\0")
+        data = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if data.endswith(b"\0"):
+                break
+    text = data.replace(b"\0", b"").decode(errors="replace").strip()
+    obj = json.loads(text) if text else {}
+    if isinstance(obj, dict) and "title" in obj and int(obj.get("status", 0) or 0) >= 400:
+        raise ViiperError(f"{obj['title']}: {obj.get('detail', '')}".strip(": "))
+    return obj
+
+
+def _clamp(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
+
+
+def _i8(v):
+    return int(_clamp(round(v * 127), -128, 127))
+
+
+class VirtualPad:
+    """Eén virtuele DualSense bij VIIPER, met een open stroom voor de standen."""
+
+    def __init__(self, host, port, bus_id):
+        self.host, self.port, self.bus_id = host, port, bus_id
+        info = _request(host, port, f'bus/{bus_id}/add {json.dumps({"type": "dualsense"})}')
+        self.dev_id = info.get("devId", info.get("deviceId"))
+        if self.dev_id is None:
+            raise ViiperError(f"onverwacht antwoord: {info}")
+        self.sock = socket.create_connection((host, port), 3.0)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock.sendall(f"bus/{bus_id}/{self.dev_id}\0".encode())
+        self.sock.settimeout(None)
+        self.alive = True
+        self.rumble = 0                  # 0..255, van Steam/het spel
+        self.rumbling = False
+        self.led = None                  # (r, g, b)
+        threading.Thread(target=self._read_feedback, daemon=True).start()
+
+    def send(self, packet):
+        try:
+            self.sock.sendall(packet)
+        except OSError:
+            self.alive = False
+
+    def _read_feedback(self):
+        buf = b""
+        try:
+            while self.alive:
+                chunk = self.sock.recv(1024)
+                if not chunk:
+                    break
+                buf += chunk
+                while len(buf) >= FEEDBACK_SIZE:
+                    f, buf = buf[:FEEDBACK_SIZE], buf[FEEDBACK_SIZE:]
+                    if f[0] & 0x03:                      # Rumble / HapticsSelect
+                        self.rumble = max(f[3], f[4])
+                    if f[1] & 0x04:
+                        self.led = (f[5], f[6], f[7])
+        except OSError:
+            pass
+        self.alive = False
+
+    def close(self):
+        self.alive = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        try:                             # meestal al weg zodra de stroom sluit
+            _request(self.host, self.port, f"bus/{self.bus_id}/remove {self.dev_id}", 1.0)
+        except (OSError, ValueError, ViiperError):
+            pass
+
+
+class Mapper:
+    """Zet de stand van één Wiimote om in een DualSense-pakketje."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.pointer = IRPointer(smoothing=0.3)
+        self.gyro = [0.0, 0.0, 0.0]
+        self._prev = None                # (pitch, yaw, roll, via_ir, tijd)
+
+    def _angles(self, w, p):
+        """(pitch, yaw, roll) in graden, of yaw None zonder sensorbar."""
+        ax, ay, az = ((a - 512) / ACCEL_1G for a in w.accel)
+        tilt_roll = math.degrees(math.atan2(ax, az)) if abs(az) + abs(ax) > 0.3 else None
+        tilt_pitch = math.degrees(math.atan2(ay, math.hypot(ax, az)))
+        if p.valid:
+            return (-(p.y - 0.5) * FOV_V, -(p.x - 0.5) * FOV_H, p.roll, True)
+        return (tilt_pitch, None, tilt_roll, False)
+
+    def _update_gyro(self, w, p, now):
+        pitch, yaw, roll, via_ir = self._angles(w, p)
+        rates = [0.0, 0.0, 0.0]
+        if self._prev and self._prev[3] == via_ir:
+            dt = max(1e-3, now - self._prev[4])
+            for i, (a, b) in enumerate(zip((pitch, yaw, roll), self._prev[:3])):
+                if a is not None and b is not None:
+                    d = (a - b + 180) % 360 - 180
+                    rates[i] = _clamp(d / dt, -2000, 2000)
+        self._prev = (pitch, yaw, roll, via_ir, now)
+        k = 0.5                                   # glad maken (ruis van de meting)
+        self.gyro = [k * g + (1 - k) * r for g, r in zip(self.gyro, rates)]
+
+    def packet(self, w, now=None):
+        now = time.monotonic() if now is None else now
+        cfg = self.cfg
+        p = self.pointer.update(w.ir, w.accel, now)
+        self._update_gyro(w, p, now)
+
+        buttons, dpad, l2, r2 = 0, 0, 0, 0
+        lx = ly = rx = ry = 0.0
+        for b in w.buttons:
+            if b in WIIMOTE_MAP:
+                buttons |= DS[WIIMOTE_MAP[b]]
+            elif b in DPAD:
+                dpad |= DPAD[b]
+
+        ext = getattr(w, "ext_type", None)
+        if ext == "nunchuk":
+            n = w.nunchuk
+            sx, sy = n["stick"]
+            lx, ly = _clamp((sx - 128) / 100, -1, 1), _clamp((sy - 128) / 100, -1, 1)
+            for b in n["buttons"]:
+                buttons |= DS[NUNCHUK_MAP[b]]
+        elif ext == "classic":
+            c = w.classic
+            (lx, ly), (rx, ry) = c["left"], c["right"]
+            l2, r2 = round(c["lt"] * 255), round(c["rt"] * 255)
+            for b in c["buttons"]:
+                if b in CLASSIC_MAP:
+                    buttons |= DS[CLASSIC_MAP[b]]
+                elif b in DPAD:
+                    dpad |= DPAD[b]
+
+        if buttons & DS["l2"]:
+            l2 = 255
+        if buttons & DS["r2"]:
+            r2 = 255
+        if cfg.get("pointer_on_right_stick") and p.valid and ext != "classic":
+            rx, ry = _clamp((p.x - 0.5) * 2, -1, 1), _clamp(-(p.y - 0.5) * 2, -1, 1)
+
+        ysign = -1 if cfg.get("stick_up_is_negative", True) else 1
+        touch = p.valid
+        tx = int(_clamp(p.x, 0, 1) * (TOUCH_W - 1))
+        ty = int(_clamp(p.y, 0, 1) * (TOUCH_H - 1))
+        gs = cfg.get("gyro_sign", [1, 1, 1])
+        gyro = [int(_clamp(round(v * s * GYRO_PER_DPS), -32768, 32767))
+                for v, s in zip(self.gyro, gs)]
+        # Wiimote-assen: x = zijkant, y = lengte (wijsrichting), z = door de voorkant.
+        # VIIPER: plat neergelegd is accel z = -1 g.
+        a_s = cfg.get("accel_sign", [1, 1, 1])
+        wx, wy, wz = ((a - 512) / ACCEL_1G for a in w.accel)
+        accel = [int(_clamp(round(v * s * ACCEL_PER_G), -32768, 32767))
+                 for v, s in zip((wx, wy, -wz), a_s)]
+
+        return struct.pack(INPUT_FMT,
+                           _i8(lx), _i8(ly * ysign), _i8(rx), _i8(ry * ysign),
+                           buttons, dpad, l2, r2,
+                           tx, ty, touch, 0, 0, False,
+                           *gyro, *accel)
+
+
+class SteamBridge:
+    """Houdt per verbonden Wiimote een virtuele DualSense in de lucht."""
+
+    def __init__(self, manager, path):
+        self.manager = manager
+        self.path = path
+        self.cfg = dict(DEFAULTS)
+        self.load()
+        self.pads = {}                   # speler -> (VirtualPad, Mapper, Wiimote)
+        self.bus_id = None
+        self.status, self.problem = "uit", False
+        self.running = True
+        self._retry = 0.0
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    # -- instellingen
+    def load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                self.cfg.update(json.load(f))
+        except (OSError, ValueError):
+            self.save()
+
+    def save(self):
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(self.cfg, f, indent=2, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def set(self, **kw):
+        changed = any(self.cfg.get(k) != v for k, v in kw.items())
+        self.cfg.update(kw)
+        self.save()
+        if changed:
+            self._drop_all()
+            self.bus_id, self._retry = None, 0.0
+
+    @property
+    def enabled(self):
+        return bool(self.cfg.get("enabled"))
+
+    # -- hoofdlus
+    def _loop(self):
+        interval = 1.0 / RATE
+        next_sync = 0.0
+        t = time.monotonic()
+        while self.running:
+            now = time.monotonic()
+            if now >= next_sync:
+                next_sync = now + 1.0
+                self._sync()
+            for player, (pad, mapper, w) in list(self.pads.items()):
+                if not pad.alive or not w.alive:
+                    continue
+                pad.send(mapper.packet(w, now))
+                want = pad.rumble > 40
+                if want != pad.rumbling:         # alleen bij verandering vanuit Steam
+                    pad.rumbling = want
+                    w.set_rumble(want)
+            t += interval
+            wait = t - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            else:
+                t = time.monotonic()
+        self._drop_all()
+
+    def _sync(self):
+        if not self.enabled:
+            if self.pads:
+                self._drop_all()
+            self.status, self.problem = "uit", False
+            return
+        host, port = self.cfg.get("host") or "127.0.0.1", int(self.cfg.get("port") or DEFAULT_PORT)
+        # weggevallen controllers opruimen
+        for player, (pad, _, w) in list(self.pads.items()):
+            if not pad.alive or not w.alive or self.manager.remotes.get(player) is not w:
+                self._drop(player)
+                if not pad.alive and w.alive:
+                    self.bus_id = None           # VIIPER herstart? opnieuw beginnen
+        remotes = {w.player: w for w in self.manager.connected()}
+        missing = [w for p, w in remotes.items() if p not in self.pads]
+        if missing and time.monotonic() >= self._retry:
+            try:
+                if self.bus_id is None:
+                    buses = _request(host, port, "bus/list").get("buses") or []
+                    self.bus_id = buses[0] if buses else _request(host, port, "bus/create")["busId"]
+                for w in missing:
+                    self.pads[w.player] = (VirtualPad(host, port, self.bus_id), Mapper(self.cfg), w)
+            except (OSError, ValueError, KeyError, ViiperError) as e:
+                self.bus_id = None
+                self._retry = time.monotonic() + 3
+                self.status, self.problem = f"VIIPER niet bereikbaar op {host}:{port} ({_short(e)})", True
+                return
+        n = len(self.pads)
+        if n:
+            self.status, self.problem = f"{n} DualSense actief via {host}", False
+        else:
+            self.status, self.problem = f"klaar ({host}); wacht op een Wiimote", False
+
+    def _drop(self, player):
+        pad, _, w = self.pads.pop(player)
+        pad.close()
+        if w.alive and w.rumble:
+            w.set_rumble(False)
+
+    def _drop_all(self):
+        for player in list(self.pads):
+            self._drop(player)
+
+    def stop(self):
+        self.running = False
+        self._drop_all()
+
+
+def _short(e):
+    text = str(e) or type(e).__name__
+    return text if len(text) < 60 else text[:57] + "…"
+
+
+def config_path(app_dir):
+    return os.path.join(app_dir, "steam.json")

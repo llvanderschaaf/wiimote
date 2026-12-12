@@ -27,7 +27,8 @@ import zlib
 from tkinter import filedialog
 
 from wiimote_audio import MEDIA_EXT, Library, beep_samples, encode
-from wiimote_core import EVENTS, FORMATS, MAX_PLAYERS, Manager
+from wiimote_core import EVENTS, EXT_NAMES, FORMATS, MAX_PLAYERS, Manager
+import steam_pad
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -849,8 +850,9 @@ class Card:
             else:
                 self._cfg(dot, state="hidden")
 
-        self._cfg(self.ext, text=("Extensie: aangesloten" if w.extension
-                                     else "Extensie: geen") if on else "",
+        ext = (EXT_NAMES.get(w.ext_type, "aangesloten") if w.extension
+               else "geen")
+        self._cfg(self.ext, text=f"Extensie: {ext}" if on else "",
                      fill=DIM)
         self.rumble_chip.show(on, on and w.rumble, WARN)
         self.beep_chip.show(on)
@@ -1008,14 +1010,15 @@ class Sidebar:
         tabs = tk.Frame(f, bg=CARD)
         tabs.pack(fill="x", padx=4, pady=(2, 8))
         self.tab_labels = {}
-        for name in ("Geluiden", "Triggers"):
+        for name in ("Geluiden", "Triggers", "Steam"):
             lab = tk.Label(tabs, text=name, bg=CARD, font=F(16),
                            cursor=CURSOR[0])
             lab.pack(side="left", padx=(0, 16))
             lab.bind("<Button-1>", lambda e, n=name: self.show(n))
             self.tab_labels[name] = lab
         self.pages = {"Geluiden": self._sounds_page(f),
-                      "Triggers": self._triggers_page(f)}
+                      "Triggers": self._triggers_page(f),
+                      "Steam": self._steam_page(f)}
         self.names, self._lines = [], None
         self.show("Geluiden")
 
@@ -1041,6 +1044,8 @@ class Sidebar:
         width = round(self.W * s + extra)
         self._draw_tile(s, width)
         self.msg.config(wraplength=width - round(40 * s))
+        self.steam_status.config(wraplength=width - round(40 * s))
+        self.steam_help.config(wraplength=width - round(40 * s))
 
     def show(self, name):
         for n, page in self.pages.items():
@@ -1115,6 +1120,79 @@ class Sidebar:
             self.lb.see(i)
         if not names:
             self.message("De map 'geluiden' is nog leeg: voeg iets toe!")
+
+    # -- steam (virtuele PS5-controller per Wiimote, zie steam_pad.py)
+    def _steam_page(self, parent):
+        page = tk.Frame(parent, bg=CARD)
+        top = tk.Frame(page, bg=CARD)
+        top.pack(fill="x", pady=(0, 10))
+        self.steam_toggle = FlatButton(top, "", self._toggle_steam)
+        self.steam_toggle.pack(side="left")
+
+        self.steam_help = tk.Label(
+            page, text="Elke Wiimote verschijnt in Steam als PS5-controller "
+                       "(knoppen, Nunchuk/Classic, IR-pointer = touchpad, "
+                       "beweging = gyro). Instellen in Steam Input.\n\n"
+                       "Op de Windows-pc: installeer usbip-win2 en VIIPER en "
+                       "start ‘viiper server’. Draait de hub op een andere "
+                       "computer (Mac)? Vul dan het IP-adres van die pc in.",
+            bg=CARD, fg=DIM, font=F(10), justify="left", anchor="w",
+            wraplength=self.W - 40)
+        self.steam_help.pack(side="bottom", fill="x", pady=(6, 0))
+
+        tk.Label(page, text="VIIPER draait op (adres van de pc):", bg=CARD,
+                 fg=TEXT, font=F(11), anchor="w").pack(fill="x")
+        row = tk.Frame(page, bg=CARD)
+        row.pack(fill="x", pady=(4, 8))
+        self.steam_host = tk.Entry(row, font=F(12), bg=SCREEN, fg=TEXT,
+                                   relief="flat", highlightthickness=1,
+                                   highlightbackground=LINE, highlightcolor=ACCENT,
+                                   insertbackground=TEXT, width=16)
+        self.steam_host.pack(side="left", fill="x", expand=True)
+        self.steam_host.bind("<Return>", lambda e: self._save_steam_host())
+        FlatButton(row, "Opslaan", self._save_steam_host).pack(side="right", padx=(6, 0))
+        self.steam_status = tk.Label(page, text="", bg=CARD, fg=DIM, font=F(11),
+                                     justify="left", anchor="w",
+                                     wraplength=self.W - 40)
+        self.steam_status.pack(fill="x")
+        return page
+
+    def init_steam(self):
+        """Na het starten van de brug: velden vullen."""
+        cfg = self.app.bridge.cfg
+        host, port = cfg.get("host", ""), cfg.get("port", steam_pad.DEFAULT_PORT)
+        self.steam_host.delete(0, "end")
+        self.steam_host.insert(0, host if port == steam_pad.DEFAULT_PORT else f"{host}:{port}")
+        self._paint_steam()
+
+    def _paint_steam(self):
+        on = self.app.bridge.enabled
+        self.steam_toggle.config(text="● Steam-controller aan" if on
+                                 else "○ Steam-controller uit")
+        self.steam_toggle.set_bg(ACCENT if on else WHITE, WHITE if on else TEXT)
+
+    def _toggle_steam(self):
+        b = self.app.bridge
+        b.set(enabled=not b.enabled)
+        self._paint_steam()
+
+    def _save_steam_host(self):
+        text = self.steam_host.get().strip() or "127.0.0.1"
+        host, _, port = text.rpartition(":") if text.count(":") == 1 else (text, "", "")
+        try:
+            port = int(port) if port else steam_pad.DEFAULT_PORT
+        except ValueError:
+            host, port = text, steam_pad.DEFAULT_PORT
+        self.app.bridge.set(host=host or "127.0.0.1", port=port)
+        self.init_steam()
+        self.app.root.focus_set()
+
+    def update_steam(self):
+        b = self.app.bridge
+        info = (b.status, WARN if b.problem else (OK if b.pads else DIM))
+        if info != getattr(self, "_steam_info", None):
+            self._steam_info = info
+            self.steam_status.config(text="Status: " + info[0], fg=info[1])
 
     # -- triggers
     def _triggers_page(self, parent):
@@ -1303,6 +1381,9 @@ class App:
               flush=True)
         self.manager = Manager(on_event=self.handle_event,
                                use_bluetooth=not os.environ.get("WIIMOTE_NO_BT"))
+        self.bridge = steam_pad.SteamBridge(self.manager,
+                                            steam_pad.config_path(APP_DIR))
+        self.sidebar.init_steam()
         print(f"· zoeker gestart (Bluetooth zonder koppelen: "
               f"{'aan' if self.manager.bt else 'uit ' + self.manager.bt_note})", flush=True)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -1582,11 +1663,13 @@ class App:
             self.info.config(text=info[0], fg=info[1])
         for card in self.cards:
             card.update(self.manager.remotes.get(card.player))
+        self.sidebar.update_steam()
         self.bottom.tick()
         self.root.after(40, self.refresh)
 
     def quit(self):
         self.triggers.save()
+        self.bridge.stop()
         self.manager.stop()
         self.root.after(200, self.root.destroy)
 
@@ -1601,6 +1684,7 @@ class App:
         self.info.config(text="Herstarten…", fg=DIM)
         self.root.update_idletasks()
         self.triggers.save()
+        self.bridge.stop()
         self.manager.stop()
         self.root.destroy()
         os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])

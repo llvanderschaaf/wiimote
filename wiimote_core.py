@@ -51,8 +51,28 @@ EVENTS.update({
     "ir_in": "Sensorbar in beeld",
     "ir_out": "Sensorbar uit beeld",
     "ext_in": "Extensie ingeplugd",
+    "ext_out": "Extensie losgehaald",
     "battery_low": "Batterij bijna leeg",
 })
+
+# Extensies: laatste 2 bytes van de ID op register A400FA (na 'onversleuteld' init)
+EXT_TYPES = {
+    b"\x00\x00": "nunchuk",
+    b"\x01\x01": "classic",          # Classic Controller (en Pro)
+    b"\x01\x03": "guitar",           # gitaar / drums
+    b"\x04\x05": "motionplus",
+}
+EXT_NAMES = {"nunchuk": "Nunchuk", "classic": "Classic Controller",
+             "guitar": "Gitaar/drums", "motionplus": "MotionPlus",
+             "unknown": "onbekend"}
+
+# Classic Controller: knoppen zijn actief-laag. naam: (byte, masker)
+CLASSIC_BUTTONS = {
+    "→": (4, 0x80), "↓": (4, 0x40), "L": (4, 0x20), "−": (4, 0x10),
+    "⌂": (4, 0x08), "+": (4, 0x04), "R": (4, 0x02),
+    "ZL": (5, 0x80), "b": (5, 0x40), "y": (5, 0x20), "a": (5, 0x10),
+    "x": (5, 0x08), "ZR": (5, 0x04), "←": (5, 0x02), "↑": (5, 0x01),
+}
 
 ACCEL_ZERO = 512          # rustwaarde per as (10-bit)
 SHAKE_LEVEL = 260         # ~2,5 g: daarboven telt het als schudden
@@ -99,6 +119,13 @@ class Wiimote:
         self.battery = None
         self.battery_low = False
         self.extension = False
+        self.ext_type = None              # "nunchuk", "classic", ... (zie EXT_TYPES)
+        # Nunchuk: stick (x, y) 0..255 (midden ~128), accel 10-bit, knoppen {"C","Z"}
+        self.nunchuk = {"stick": (128, 128), "accel": (ACCEL_ZERO,) * 3,
+                        "buttons": set()}
+        # Classic: sticks -1..1, triggers 0..1, knoppen (namen uit CLASSIC_BUTTONS)
+        self.classic = {"left": (0.0, 0.0), "right": (0.0, 0.0),
+                        "lt": 0.0, "rt": 0.0, "buttons": set()}
         self.last_event = None            # (sleutel, tijd)
         # intern
         self.last_data = time.time()
@@ -145,6 +172,23 @@ class Wiimote:
         self._write_reg(0xB00030, [0x08])
         self._send([0x12, 0x04, 0x37])
         self.request_status()
+
+    def _read_reg(self, addr, size):
+        self._send([0x17, 0x04, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF,
+                    addr & 0xFF, size >> 8, size & 0xFF])
+
+    def _init_extension(self):
+        """Extensie 'onversleuteld' aanzetten en vragen welke het is.
+        Het antwoord (rapport 0x21) komt binnen in _handle."""
+        def run():
+            try:
+                time.sleep(0.05)
+                self._write_reg(0xA400F0, [0x55])
+                self._write_reg(0xA400FB, [0x00])
+                self._read_reg(0xA400FA, 6)
+            except (OSError, ValueError):
+                self.alive = False
+        threading.Thread(target=run, daemon=True).start()
 
     def request_status(self):
         self.last_status = time.time()
@@ -316,8 +360,13 @@ class Wiimote:
             low, ext = bool(d[3] & 0x01), bool(d[3] & 0x02)
             if low and not self.battery_low:
                 self._emit("battery_low")
-            if ext and not self.extension and self._status_seen:
-                self._emit("ext_in")
+            if ext and not self.extension:
+                self._init_extension()        # ook als hij er al in zat bij verbinden
+                if self._status_seen:
+                    self._emit("ext_in")
+            elif not ext and self.extension:
+                self.ext_type = None
+                self._emit("ext_out")
             self.battery_low, self.extension = low, ext
             self.battery = min(100, round(d[6] / 200 * 100))
             self._status_seen = True
@@ -342,6 +391,37 @@ class Wiimote:
             if visible != self._ir_visible and now - self._ir_changed > 0.4:
                 self._ir_visible, self._ir_changed = visible, now
                 self._emit("ir_in" if visible else "ir_out")
+            if self.extension and len(d) >= 22:
+                self._parse_extension(bytes(d[16:22]))
+
+        elif rid == 0x21:                     # antwoord op _read_reg
+            addr = (d[4] << 8) | d[5]
+            if addr == 0x00FA and (d[3] & 0x0F) == 0 and len(d) >= 12:
+                self.ext_type = EXT_TYPES.get(bytes(d[10:12]), "unknown")
+
+    def _parse_extension(self, e):
+        if self.ext_type == "nunchuk":
+            self.nunchuk = {
+                "stick": (e[0], e[1]),
+                "accel": ((e[2] << 2) | ((e[5] >> 2) & 3),
+                          (e[3] << 2) | ((e[5] >> 4) & 3),
+                          (e[4] << 2) | ((e[5] >> 6) & 3)),
+                "buttons": {n for n, m in (("Z", 0x01), ("C", 0x02))
+                            if not e[5] & m},
+            }
+        elif self.ext_type == "classic":
+            lx, ly = e[0] & 0x3F, e[1] & 0x3F
+            rx = ((e[0] >> 3) & 0x18) | ((e[1] >> 5) & 0x06) | ((e[2] >> 7) & 0x01)
+            ry = e[2] & 0x1F
+            lt = ((e[2] >> 2) & 0x18) | ((e[3] >> 5) & 0x07)
+            rt = e[3] & 0x1F
+            self.classic = {
+                "left": ((lx - 32) / 31, (ly - 32) / 31),
+                "right": ((rx - 16) / 15, (ry - 16) / 15),
+                "lt": lt / 31, "rt": rt / 31,
+                "buttons": {n for n, (i, m) in CLASSIC_BUTTONS.items()
+                            if not e[i] & m},
+            }
 
     def close(self):
         self.stop_sound()

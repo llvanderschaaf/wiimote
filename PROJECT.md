@@ -61,6 +61,7 @@ passend artefact mag als dat iets duidelijker maakt.
 | `triggers.json` | Triggerregels: `{"enabled": true, "rules": [{"event", "sound", "rumble"}]}` |
 | `hub-log.txt` | Log van de laatste start |
 | `wiimote_reader.py` | Eerste simpele terminal-uitlezer (oud) |
+| `steam_pad.py` | Steam-brug: elke Wiimote wordt een virtuele PS5 DualSense via VIIPER (tab "Steam" in de hub, instellingen in `steam.json`) |
 
 **Transportlaag:** `Wiimote` praat met een `link` met `write(data)`, `read(size, timeout_ms)` en
 `close()`. Nu: `HidTransport` (gekoppeld, via hidapi) en `BTLink` (zonder koppelen).
@@ -111,10 +112,11 @@ Een brug-apparaat kan straks gewoon een derde transport worden (bijv. `UdpLink`)
 - Batterij: byte 6 van het statusrapport (~0xC8 = vol), plus een vlag voor bijna leeg.
 
 ## Ideeën en plannen
-- **Steam:** virtuele controller. Windows: `vgamepad` (ViGEmBus, retired maar werkt);
-  Linux/Steam Deck: `uinput`. Liever een DualShock 4 nadoen dan een Xbox-controller,
-  vanwege de bewegingskanalen. Op macOS vergt een virtuele controller een DriverKit-driver met
-  beperkte Apple-rechten (niet praktisch).
+- **Steam (gebouwd, 12 dec 2026):** virtuele PS5 DualSense via [VIIPER](https://github.com/Alia5/VIIPER)
+  (USB/IP; Windows met usbip-win2, ook Linux). Gyro+accel, touchpad (IR-pointer), trillen terug.
+  macOS kan geen virtuele controller maken zonder Apple-recht `com.apple.developer.hid.virtual.device`
+  (betaald account + goedkeuring) of SIP/AMFI uit; daarom draait VIIPER op de Windows-pc en kan de
+  hub op de Mac er via het netwerk (poort 3242) naartoe sturen. Nog niet getest op echte hardware.
 - Input bundelen en via UDP doorsturen (zie brug-apparaat).
 - Trilpatronen, Mii's uitlezen uit het EEPROM, "piep om terug te vinden" (bestaat al).
 - Lo-fi geluid is juist leuk: elk audio-/videofragment comprimeren en afspelen.
