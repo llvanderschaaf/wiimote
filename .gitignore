@@ -11,3 +11,6 @@ venv/
 .cache/
 hub-log.txt
 *.bak-*
+
+# Per computer: laatste venstergrootte/-plek
+venster.json

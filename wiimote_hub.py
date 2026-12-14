@@ -16,6 +16,7 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -46,6 +47,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SOUND_DIR = os.path.join(APP_DIR, "geluiden")
 CACHE_DIR = os.path.join(APP_DIR, ".cache")
 TRIGGER_FILE = os.path.join(APP_DIR, "triggers.json")
+WINDOW_FILE = os.path.join(APP_DIR, "venster.json")      # laatste venstergrootte/-plek/tab
 RUIS_DIR = os.path.join(APP_DIR, "beeldmateriaal")   # ruis_100.gif, ruis_150.gif, ...
 RUIS_STEP = 2                                        # elk 2e beeld van de GIF (scheelt geheugen/CPU)
 RUIS_MS = 30 * RUIS_STEP                             # GIF: 30 ms per beeld (zie snij_ruis.py)
@@ -1056,6 +1058,9 @@ class Sidebar:
         self.steam_check.config(wraplength=width - round(40 * s))
 
     def show(self, name):
+        if name not in self.pages:
+            name = "Geluiden"
+        self.current = name
         for n, page in self.pages.items():
             page.pack_forget()
             self.tab_labels[n].config(fg=ACCENT if n == name else DIM)
@@ -1425,6 +1430,8 @@ class App:
         self._layout_job = None
         self._gaps = None
         self.root.bind("<Configure>", self._on_resize)
+        self._normal_geom = None
+        self._restore_window()
 
         if self.dnd:
             self._register_drop(self.root)
@@ -1454,9 +1461,68 @@ class App:
         self.root.attributes("-fullscreen", on)
         self.fs_btn.config(text="⛶ Venster" if on else "⛶ Volledig scherm")
 
+    # -- venster onthouden (venster.json)
+    def _window_state(self):
+        try:
+            if bool(int(self.root.attributes("-fullscreen"))):
+                return "fullscreen"
+        except (tk.TclError, ValueError):
+            pass
+        try:
+            if self.root.state() == "zoomed":
+                return "zoomed"
+        except tk.TclError:
+            pass
+        return "normal"
+
+    def _save_window(self):
+        state = self._window_state()
+        if state == "normal":
+            self._normal_geom = self.root.geometry()
+        data = {"geometry": self._normal_geom, "state": state,
+                "tab": getattr(self.sidebar, "current", "Geluiden")}
+        try:
+            with open(WINDOW_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except OSError:
+            pass
+
+    def _restore_window(self):
+        try:
+            with open(WINDOW_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        self.sidebar.show(data.get("tab", "Geluiden"))
+        m = re.match(r"(\d+)x(\d+)(?:\+(-?\d+)\+(-?\d+))?$", data.get("geometry") or "")
+        if m:
+            w, h = max(int(m[1]), self.base[0]), max(int(m[2]), self.base[1])
+            geom = f"{w}x{h}"
+            if m[3] is not None:
+                # nooit helemaal buiten beeld (bv. als een tweede scherm weg is)
+                sw, sh = self.root.winfo_vrootwidth(), self.root.winfo_vrootheight()
+                x = min(max(int(m[3]), -(w - 120)), max(0, sw - 120))
+                y = min(max(int(m[4]), 0), max(0, sh - 120))
+                geom += f"+{x}+{y}"
+            try:
+                self.root.geometry(geom)
+                self._normal_geom = geom
+            except tk.TclError:
+                pass
+        state = data.get("state")
+        if state == "zoomed":
+            try:
+                self.root.state("zoomed")
+            except tk.TclError:
+                pass
+        elif state == "fullscreen":
+            self.root.after(300, lambda: self.toggle_fullscreen(True))
+
     def _on_resize(self, event):
         if event.widget is not self.root:
             return
+        if self._window_state() == "normal":
+            self._normal_geom = self.root.geometry()
         if self._layout_job:
             self.root.after_cancel(self._layout_job)
         self._layout_job = self.root.after(120, self._relayout)
@@ -1720,6 +1786,7 @@ class App:
         self.root.after(40, self.refresh)
 
     def quit(self):
+        self._save_window()
         self.triggers.save()
         self.bridge.stop()
         self.manager.stop()
@@ -1735,6 +1802,7 @@ class App:
         """Sluit alles netjes af en start dezelfde app opnieuw (⌘R)."""
         self.info.config(text="Herstarten…", fg=DIM)
         self.root.update_idletasks()
+        self._save_window()
         self.triggers.save()
         self.bridge.stop()
         self.manager.stop()
