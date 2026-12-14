@@ -484,6 +484,25 @@ def find_usbip():
     return None
 
 
+def install_viiper():
+    """Start de installatie van VIIPER (+ USB/IP-driver) in een eigen venster.
+    Windows vraagt zelf om beheerdersrechten. Geeft een korte uitleg terug."""
+    if sys.platform != "win32":
+        return "Automatisch installeren kan alleen op Windows."
+    if shutil.which("winget"):
+        cmd = ("winget install -e --id Alia5.VIIPER --accept-package-agreements "
+               "--accept-source-agreements & echo. & echo Klaar. Herstart de pc als "
+               "daarom gevraagd wordt, en klik daarna in de hub op Controleer VIIPER. & pause")
+        subprocess.Popen(["cmd", "/c", "start", "VIIPER installeren", "cmd", "/c", cmd])
+        print("· Steam: VIIPER-installatie gestart via winget", flush=True)
+        return ("Installatie gestart in een apart venster. Klik op Ja bij de "
+                "beheerdersvraag; misschien moet de pc daarna opnieuw opstarten.")
+    import webbrowser
+    webbrowser.open("https://github.com/Alia5/VIIPER/releases/latest")
+    return ("winget ontbreekt: download viiper-windows-amd64.exe van de pagina die "
+            "nu opent, dubbelklik en kies Install (met USBIP).")
+
+
 def check_viiper(host="127.0.0.1", port=DEFAULT_PORT, bridge=None):
     """Controleer stap voor stap of VIIPER werkt.
     Geeft een lijst van (ok, tekst); ok is True, False of None (= onbekend/info)."""

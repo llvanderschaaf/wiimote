@@ -29,7 +29,9 @@ def main():
     except ConnectionRefusedError:
         exe = sp.find_viiper()
         if not exe:
-            print("VIIPER is niet geïnstalleerd. Voer uit:  winget install Alia5.VIIPER")
+            print("VIIPER is niet geïnstalleerd.")
+            if input("Nu installeren? [j/n] ").strip().lower().startswith("j"):
+                print(sp.install_viiper())
             return
         print(f"VIIPER draait niet; starten: {exe} server")
         import subprocess

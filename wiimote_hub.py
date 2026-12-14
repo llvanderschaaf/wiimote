@@ -1156,8 +1156,12 @@ class Sidebar:
                                      justify="left", anchor="w",
                                      wraplength=self.W - 40)
         self.steam_status.pack(fill="x")
-        self.steam_check_btn = FlatButton(page, "Controleer VIIPER", self._check_viiper)
-        self.steam_check_btn.pack(anchor="w", pady=(8, 4))
+        btns = tk.Frame(page, bg=CARD)
+        btns.pack(fill="x", pady=(8, 4))
+        self.steam_check_btn = FlatButton(btns, "Controleer VIIPER", self._check_viiper)
+        self.steam_check_btn.pack(side="left")
+        # alleen zichtbaar als de controle zegt dat VIIPER ontbreekt
+        self.steam_install_btn = FlatButton(btns, "VIIPER installeren", self._install_viiper)
         self.steam_check = tk.Label(page, text="", bg=CARD, fg=TEXT, font=F(10),
                                     justify="left", anchor="w",
                                     wraplength=self.W - 40)
@@ -1179,9 +1183,24 @@ class Sidebar:
             text = steam_pad.format_check(res)
             print("· VIIPER-controle:\n" + text, flush=True)
             bad = any(ok is False for ok, _ in res)
-            self.app.root.after(0, lambda: self.steam_check.config(
-                text=text, fg=WARN if bad else TEXT))
+            missing = steam_pad.find_viiper() is None and sys.platform == "win32"
+
+            def show():
+                self.steam_check.config(text=text, fg=WARN if bad else TEXT)
+                if missing:
+                    self.steam_install_btn.pack(side="left", padx=(6, 0))
+                else:
+                    self.steam_install_btn.pack_forget()
+            self.app.root.after(0, show)
         threading.Thread(target=work, daemon=True).start()
+
+    def _install_viiper(self):
+        try:
+            msg = steam_pad.install_viiper()
+        except OSError as e:
+            msg = f"Installeren starten lukte niet: {e}"
+        self.steam_check.config(text=msg, fg=TEXT)
+        self.steam_install_btn.pack_forget()
 
     def init_steam(self):
         """Na het starten van de brug: velden vullen."""
