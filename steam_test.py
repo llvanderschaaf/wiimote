@@ -6,6 +6,7 @@ elke seconde op Kruis (✕ = 'A' in Steam) drukken en de linker stick rondjes
 draaien. Zo zie je of het probleem bij VIIPER/Steam zit of bij de Wiimote.
 
 Gebruik (in de wiimote-map):   py steam_test.py            (VIIPER op deze pc)
+                               py steam_test.py check      (alleen de controle)
                                py steam_test.py 192.168.1.20  (VIIPER op een andere pc)
 """
 import math
@@ -17,9 +18,12 @@ import steam_pad as sp
 
 
 def main():
-    host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
+    host = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] != "check" else "127.0.0.1"
     port = sp.DEFAULT_PORT
-    print(f"VIIPER op {host}:{port} …")
+    print(f"VIIPER op {host}:{port} – controle:")
+    print(sp.format_check(sp.check_viiper(host, port)), "\n")
+    if len(sys.argv) > 2 and sys.argv[2] == "check" or (len(sys.argv) > 1 and sys.argv[1] == "check"):
+        return
     try:
         buses = sp._request(host, port, "bus/list").get("buses") or []
     except ConnectionRefusedError:

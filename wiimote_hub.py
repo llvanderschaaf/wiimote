@@ -1046,6 +1046,7 @@ class Sidebar:
         self.msg.config(wraplength=width - round(40 * s))
         self.steam_status.config(wraplength=width - round(40 * s))
         self.steam_help.config(wraplength=width - round(40 * s))
+        self.steam_check.config(wraplength=width - round(40 * s))
 
     def show(self, name):
         for n, page in self.pages.items():
@@ -1155,7 +1156,32 @@ class Sidebar:
                                      justify="left", anchor="w",
                                      wraplength=self.W - 40)
         self.steam_status.pack(fill="x")
+        self.steam_check_btn = FlatButton(page, "Controleer VIIPER", self._check_viiper)
+        self.steam_check_btn.pack(anchor="w", pady=(8, 4))
+        self.steam_check = tk.Label(page, text="", bg=CARD, fg=TEXT, font=F(10),
+                                    justify="left", anchor="w",
+                                    wraplength=self.W - 40)
+        self.steam_check.pack(fill="x")
         return page
+
+    def _check_viiper(self):
+        """Controle in een eigen thread (kan een paar seconden duren)."""
+        b = self.app.bridge
+        host = b.cfg.get("host") or "127.0.0.1"
+        port = int(b.cfg.get("port") or steam_pad.DEFAULT_PORT)
+        self.steam_check.config(text="Bezig met controleren…", fg=DIM)
+
+        def work():
+            try:
+                res = steam_pad.check_viiper(host, port, b)
+            except Exception as e:  # noqa: BLE001
+                res = [(False, f"Controle mislukt: {e}")]
+            text = steam_pad.format_check(res)
+            print("· VIIPER-controle:\n" + text, flush=True)
+            bad = any(ok is False for ok, _ in res)
+            self.app.root.after(0, lambda: self.steam_check.config(
+                text=text, fg=WARN if bad else TEXT))
+        threading.Thread(target=work, daemon=True).start()
 
     def init_steam(self):
         """Na het starten van de brug: velden vullen."""

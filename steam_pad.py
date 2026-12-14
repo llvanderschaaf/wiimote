@@ -470,5 +470,77 @@ def find_viiper():
     return None
 
 
+def find_usbip():
+    """Pad naar het USB/IP-programma (hoort bij de usbip-win2-driver), of None."""
+    found = shutil.which("usbip.exe" if sys.platform == "win32" else "usbip")
+    if found:
+        return found
+    if sys.platform == "win32":
+        for base in (os.environ.get("ProgramFiles", r"C:\Program Files"),
+                     os.environ.get("ProgramFiles(x86)", "")):
+            p = os.path.join(base, "USBip", "usbip.exe")
+            if base and os.path.isfile(p):
+                return p
+    return None
+
+
+def check_viiper(host="127.0.0.1", port=DEFAULT_PORT, bridge=None):
+    """Controleer stap voor stap of VIIPER werkt.
+    Geeft een lijst van (ok, tekst); ok is True, False of None (= onbekend/info)."""
+    out = []
+    local = host in ("127.0.0.1", "localhost", "::1")
+    if local:
+        exe = find_viiper()
+        out.append((bool(exe), f"VIIPER geïnstalleerd: {exe}" if exe else
+                    "VIIPER niet gevonden – installeer: winget install Alia5.VIIPER"))
+        usbip = find_usbip()
+        out.append((True if usbip else None,
+                    "USB/IP-driver (usbip-win2) gevonden" if usbip else
+                    "usbip.exe niet gevonden – driver mogelijk niet geïnstalleerd "
+                    "(installeer VIIPER opnieuw en kies 'USBIP installeren')"))
+    try:
+        info = _request(host, port, "ping", 2.0)
+        out.append((True, f"Server bereikbaar op {host}:{port} "
+                          f"(versie {info.get('version', '?')})"))
+    except ConnectionRefusedError:
+        out.append((False, f"Server draait niet op {host}:{port} – start: viiper server"))
+        return out
+    except (OSError, ValueError, ViiperError) as e:
+        out.append((False, f"Server niet bereikbaar op {host}:{port}: {_short(e)}"))
+        if not local:
+            out.append((None, "Let op: VIIPER wil voor verbindingen van een andere computer "
+                              "een wachtwoord; dat ondersteunt de hub nog niet"))
+        return out
+    try:
+        buses = _request(host, port, "bus/list", 2.0).get("buses") or []
+        total = 0
+        for b in buses:
+            devs = _request(host, port, f"bus/{b}/list", 2.0).get("devices") or []
+            total += len(devs)
+        out.append((None, f"{len(buses)} bus(sen), {total} virtuele controller(s) bij VIIPER"))
+    except (OSError, ValueError, ViiperError) as e:
+        out.append((None, f"Kon bussen niet opvragen: {_short(e)}"))
+    if local and sys.platform == "win32" and find_usbip():
+        try:
+            r = subprocess.run([find_usbip(), "port"], capture_output=True, text=True,
+                               timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            n = sum(1 for line in r.stdout.splitlines() if line.strip().lower().startswith("port"))
+            out.append((None, f"In Windows aangesloten USB/IP-apparaten: {n}"))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if bridge is not None:
+        if not bridge.enabled:
+            out.append((None, "Steam-controller staat uit in de hub"))
+        for player, (pad, _, w) in sorted(bridge.pads.items()):
+            out.append((pad.alive, f"Speler {player}: stroom {'open' if pad.alive else 'dicht'}, "
+                                   f"{pad.sent} pakketjes verstuurd"))
+    return out
+
+
+def format_check(results):
+    mark = {True: "✓", False: "✗", None: "·"}
+    return "\n".join(f"{mark[ok]} {text}" for ok, text in results)
+
+
 def config_path(app_dir):
     return os.path.join(app_dir, "steam.json")
