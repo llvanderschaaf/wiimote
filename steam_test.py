@@ -20,7 +20,18 @@ def main():
     host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
     port = sp.DEFAULT_PORT
     print(f"VIIPER op {host}:{port} …")
-    buses = sp._request(host, port, "bus/list").get("buses") or []
+    try:
+        buses = sp._request(host, port, "bus/list").get("buses") or []
+    except ConnectionRefusedError:
+        exe = sp.find_viiper()
+        if not exe:
+            print("VIIPER is niet geïnstalleerd. Voer uit:  winget install Alia5.VIIPER")
+            return
+        print(f"VIIPER draait niet; starten: {exe} server")
+        import subprocess
+        subprocess.Popen([exe, "server"])
+        time.sleep(3)
+        buses = sp._request(host, port, "bus/list").get("buses") or []
     bus = buses[0] if buses else sp._request(host, port, "bus/create")["busId"]
     pad = sp.VirtualPad(host, port, bus)
     print(f"DualSense aangemaakt (bus {bus}, apparaat {pad.dev_id}).")

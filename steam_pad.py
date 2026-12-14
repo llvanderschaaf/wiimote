@@ -33,7 +33,10 @@ Instellingen: steam.json (wordt vanzelf gemaakt).
 import json
 import math
 import os
+import shutil
 import socket
+import subprocess
+import sys
 import struct
 import threading
 import time
@@ -284,6 +287,8 @@ class SteamBridge:
         self.running = True
         self._retry = 0.0
         self._crash_logged = False
+        self._viiper_proc = None
+        self._viiper_tries = 0
         self.error = None
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -389,6 +394,8 @@ class SteamBridge:
                 self.bus_id = None
                 self._retry = time.monotonic() + 3
                 self.status, self.problem = f"VIIPER niet bereikbaar op {host}:{port} ({_short(e)})", True
+                if isinstance(e, ConnectionRefusedError) and host in ("127.0.0.1", "localhost"):
+                    self._start_local_viiper()
                 return
         n = len(self.pads)
         if n:
@@ -404,6 +411,32 @@ class SteamBridge:
                 self.status += f"\nfout: {self.error}" 
         else:
             self.status, self.problem = f"klaar ({host}); wacht op een Wiimote", False
+
+    def _start_local_viiper(self):
+        """Draait VIIPER niet op deze pc? Dan zelf de server starten (één keer)."""
+        if self._viiper_proc is not None and self._viiper_proc.poll() is None:
+            self.status = "VIIPER-server wordt gestart…"
+            self.problem = False
+            return
+        exe = find_viiper()
+        if not exe:
+            self.status = ("VIIPER is niet geïnstalleerd. Windows: open een terminal en "
+                           "voer uit: winget install Alia5.VIIPER (daarna evt. herstarten)")
+            return
+        if self._viiper_tries >= 3:
+            self.status += " – starten lukt niet, start ‘viiper server’ zelf om de fout te zien"
+            return
+        self._viiper_tries += 1
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._viiper_proc = subprocess.Popen([exe, "server"], creationflags=flags,
+                                                 stdout=subprocess.DEVNULL,
+                                                 stderr=subprocess.DEVNULL)
+            print(f"· Steam: VIIPER-server gestart ({exe})", flush=True)
+            self.status, self.problem = "VIIPER-server wordt gestart…", False
+            self._retry = time.monotonic() + 2
+        except OSError as e:
+            self.status += f" – kon VIIPER niet starten: {_short(e)}"
 
     def _drop(self, player):
         pad, _, w = self.pads.pop(player)
@@ -423,6 +456,18 @@ class SteamBridge:
 def _short(e):
     text = str(e) or type(e).__name__
     return text if len(text) < 60 else text[:57] + "…"
+
+
+def find_viiper():
+    """Pad naar viiper(.exe), of None."""
+    found = shutil.which("viiper")
+    if found:
+        return found
+    if sys.platform == "win32":
+        p = os.path.join(os.environ.get("LOCALAPPDATA", ""), "VIIPER", "viiper.exe")
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def config_path(app_dir):
