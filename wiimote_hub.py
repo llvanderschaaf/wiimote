@@ -24,6 +24,13 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import zlib
+
+# Windows-console/log is vaak cp1252: tekens als ✓ ✗ mogen nooit laten crashen
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 from tkinter import filedialog
 
 from wiimote_audio import MEDIA_EXT, Library, beep_samples, encode

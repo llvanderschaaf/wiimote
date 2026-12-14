@@ -14,6 +14,13 @@ import struct
 import sys
 import time
 
+# Windows-console/log is vaak cp1252: tekens als ✓ ✗ mogen nooit laten crashen
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 import steam_pad as sp
 
 

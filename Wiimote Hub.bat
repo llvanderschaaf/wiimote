@@ -15,6 +15,10 @@ type nul > ".schrijftest" 2>nul
 if not exist ".schrijftest" goto :geen_schrijfrecht
 del ".schrijftest" >nul 2>nul
 
+rem --- Python-uitvoer altijd als UTF-8 (ook speciale tekens)
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+
 rem --- benodigde pakketten (alleen installeren als ze ontbreken)
 call :need hid hidapi
 call :need tkinterdnd2 tkinterdnd2
