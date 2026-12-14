@@ -1339,6 +1339,33 @@ class Sidebar:
 # ------------------------------------------------------------------------ app
 
 
+def monitor_rect(x, y):
+    """Windows: werkgebied (links, boven, rechts, onder) van het scherm op punt
+    (x, y), of None als daar geen scherm is."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+        user32 = ctypes.windll.user32
+        user32.MonitorFromPoint.restype = wintypes.HANDLE
+        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+        mon = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 0)   # 0 = NULL als er niets is
+        if not mon:
+            return None
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+            return None
+        r = info.rcWork
+        return r.left, r.top, r.right, r.bottom
+    except Exception:  # noqa: BLE001 – geen Windows of geen ctypes
+        return None
+
+
 class App:
     def __init__(self):
         self.dnd = False
@@ -1479,13 +1506,35 @@ class App:
         state = self._window_state()
         if state == "normal":
             self._normal_geom = self.root.geometry()
+        # 'at' = echte plek, ook als hij gemaximaliseerd/volledig scherm staat:
+        # daaraan zien we op welk scherm hij stond
         data = {"geometry": self._normal_geom, "state": state,
+                "at": [self.root.winfo_x(), self.root.winfo_y()],
                 "tab": getattr(self.sidebar, "current", "Geluiden")}
         try:
             with open(WINDOW_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
         except OSError:
             pass
+
+    def _place_on_screen(self, x, y, w, h, at=None):
+        """Zet (x, y) op het scherm waar het venster de vorige keer stond.
+        Is dat scherm er niet meer, dan op het hoofdscherm."""
+        at = tuple(at) if at and len(at) == 2 else None
+        if sys.platform == "win32":
+            target = (monitor_rect(at[0] + 60, at[1] + 30) if at else None) \
+                or monitor_rect(x + 60, y + 30) or monitor_rect(0, 0)
+            if target is None:
+                return x, y
+            left, top, right, bottom = target
+            if not (left <= x + 60 < right and top <= y + 30 < bottom):
+                x, y = left + 40, top + 40          # wel dat scherm, andere plek
+            x = min(max(x, left - (w - 120)), right - 120)
+            y = min(max(y, top), bottom - 120)
+            return x, y
+        # macOS/Linux: één groot virtueel bureaublad; alleen niet helemaal weg
+        sw, sh = self.root.winfo_vrootwidth(), self.root.winfo_vrootheight()
+        return min(max(x, -(w - 120)), max(0, sw - 120)), min(max(y, 0), max(0, sh - 120))
 
     def _restore_window(self):
         try:
@@ -1499,10 +1548,7 @@ class App:
             w, h = max(int(m[1]), self.base[0]), max(int(m[2]), self.base[1])
             geom = f"{w}x{h}"
             if m[3] is not None:
-                # nooit helemaal buiten beeld (bv. als een tweede scherm weg is)
-                sw, sh = self.root.winfo_vrootwidth(), self.root.winfo_vrootheight()
-                x = min(max(int(m[3]), -(w - 120)), max(0, sw - 120))
-                y = min(max(int(m[4]), 0), max(0, sh - 120))
+                x, y = self._place_on_screen(int(m[3]), int(m[4]), w, h, data.get("at"))
                 geom += f"+{x}+{y}"
             try:
                 self.root.geometry(geom)
@@ -1512,6 +1558,7 @@ class App:
         state = data.get("state")
         if state == "zoomed":
             try:
+                self.root.update_idletasks()     # eerst naar het juiste scherm
                 self.root.state("zoomed")
             except tk.TclError:
                 pass
