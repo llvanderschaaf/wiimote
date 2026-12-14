@@ -75,6 +75,9 @@ CLASSIC_BUTTONS = {
 }
 
 ACCEL_ZERO = 512          # rustwaarde per as (10-bit)
+MP_ZERO = 8192            # MotionPlus: rustwaarde (14-bit), wordt bijgesteld
+MP_SLOW = 20.0            # stappen per graad/s in de langzame stand (tot ~400 °/s)
+MP_FAST = MP_SLOW * 440 / 2000   # snelle stand (tot ~2000 °/s)
 SHAKE_LEVEL = 260         # ~2,5 g: daarboven telt het als schudden
 SPEAKER_IDLE_OFF = 10     # s stilte voordat de speaker uitgaat (batterij)
 
@@ -126,6 +129,13 @@ class Wiimote:
         # Classic: sticks -1..1, triggers 0..1, knoppen (namen uit CLASSIC_BUTTONS)
         self.classic = {"left": (0.0, 0.0), "right": (0.0, 0.0),
                         "lt": 0.0, "rt": 0.0, "buttons": set()}
+        # MotionPlus (los of ingebouwd in Wii Remote Plus): echte gyro in graden/s
+        self.gyro = None                  # (pitch, yaw, roll) of None zonder MotionPlus
+        self._mp_probed = False
+        self._mp_on = False
+        self._mp_bias = [0.0, 0.0, 0.0]
+        self._mp_samples = 0
+        self._pending_read = None
         self.last_event = None            # (sleutel, tijd)
         # intern
         self.last_data = time.time()
@@ -183,12 +193,60 @@ class Wiimote:
         def run():
             try:
                 time.sleep(0.05)
-                self._write_reg(0xA400F0, [0x55])
-                self._write_reg(0xA400FB, [0x00])
+                if not self._mp_on:
+                    # (bij een actieve MotionPlus niet: 0x55 op A400F0 zet hem uit)
+                    self._write_reg(0xA400F0, [0x55])
+                    self._write_reg(0xA400FB, [0x00])
+                self._pending_read = "ext"
                 self._read_reg(0xA400FA, 6)
             except (OSError, ValueError):
                 self.alive = False
         threading.Thread(target=run, daemon=True).start()
+
+    # ---------------------------------------------------- MotionPlus (gyro)
+    def _probe_motionplus(self):
+        """Zit er een (ingebouwde) MotionPlus in? Antwoord komt als 0x21."""
+        if self._mp_probed:
+            return
+        self._mp_probed = True
+
+        def run():
+            try:
+                time.sleep(0.2)
+                self._pending_read = "mp"
+                self._read_reg(0xA600FA, 6)
+            except (OSError, ValueError):
+                self.alive = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def _activate_motionplus(self):
+        def run():
+            try:
+                self._mp_on = True
+                self._write_reg(0xA600F0, [0x55])
+                self._write_reg(0xA600FE, [0x04])   # alleen MotionPlus (geen doorgeefmodus)
+            except (OSError, ValueError):
+                self.alive = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def _parse_motionplus(self, e):
+        raw = (e[0] | (e[3] & 0xFC) << 6,      # yaw   (draaien links/rechts)
+               e[1] | (e[4] & 0xFC) << 6,      # roll  (om de lengteas)
+               e[2] | (e[5] & 0xFC) << 6)      # pitch (neus omhoog/omlaag)
+        slow = (e[3] & 0x02, e[4] & 0x02, e[3] & 0x01)
+        # ~20 stappen per graad/s in langzame stand, 2000/440 keer grover in snelle
+        dps = [(r - MP_ZERO) / (MP_SLOW if s else MP_FAST) for r, s in zip(raw, slow)]
+        # nulpunt bijstellen: eerst gemiddelde van de start, daarna langzaam als hij stil ligt
+        if self._mp_samples < 60:
+            self._mp_samples += 1
+            k = 1 / self._mp_samples
+            self._mp_bias = [b + k * (d - b) for b, d in zip(self._mp_bias, dps)]
+        else:
+            rel = [d - b for d, b in zip(dps, self._mp_bias)]
+            if all(abs(v) < 3 for v in rel):
+                self._mp_bias = [b + 0.01 * v for b, v in zip(self._mp_bias, rel)]
+        yaw, roll, pitch = (d - b for d, b in zip(dps, self._mp_bias))
+        self.gyro = (pitch, yaw, roll)
 
     def request_status(self):
         self.last_status = time.time()
@@ -366,7 +424,13 @@ class Wiimote:
                     self._emit("ext_in")
             elif not ext and self.extension:
                 self.ext_type = None
+                self.gyro = None
+                if self._mp_on:                # MotionPlus ging uit (bv. Nunchuk erin)
+                    self._mp_on = False
+                    self._mp_probed = False
                 self._emit("ext_out")
+            if not ext:
+                self._probe_motionplus()
             self.battery_low, self.extension = low, ext
             self.battery = min(100, round(d[6] / 200 * 100))
             self._status_seen = True
@@ -396,11 +460,24 @@ class Wiimote:
 
         elif rid == 0x21:                     # antwoord op _read_reg
             addr = (d[4] << 8) | d[5]
-            if addr == 0x00FA and (d[3] & 0x0F) == 0 and len(d) >= 12:
+            ok = (d[3] & 0x0F) == 0 and len(d) >= 12
+            which, self._pending_read = self._pending_read, None
+            if addr == 0x00FA and which == "mp":
+                # ingeklapte MotionPlus meldt zich als xx xx A6 20 00 05
+                if ok and bytes(d[8:10]) == b"\xa6\x20" and d[11] == 0x05 \
+                        and not self.extension:
+                    self._activate_motionplus()
+            elif addr == 0x00FA and ok:
                 self.ext_type = EXT_TYPES.get(bytes(d[10:12]), "unknown")
+                if self.ext_type == "motionplus":
+                    self._mp_on = True
+                    self._mp_samples = 0
 
     def _parse_extension(self, e):
-        if self.ext_type == "nunchuk":
+        if self.ext_type == "motionplus":
+            if e[5] & 0x02:                   # MotionPlus-pakket (geen doorgegeven extensie)
+                self._parse_motionplus(e)
+        elif self.ext_type == "nunchuk":
             self.nunchuk = {
                 "stick": (e[0], e[1]),
                 "accel": ((e[2] << 2) | ((e[5] >> 2) & 3),

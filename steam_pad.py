@@ -79,6 +79,7 @@ DEFAULTS = {
     "stick_up_is_negative": True,      # klopt 'omhoog' niet? zet op false
     "gyro_sign": [1, 1, 1],            # pitch, yaw, roll omdraaien met -1
     "accel_sign": [1, 1, 1],
+    "tilt_as_yaw": True,               # zonder sensorbar/MotionPlus: kantelen = links/rechts
 }
 
 
@@ -191,6 +192,11 @@ class Mapper:
         return (tilt_pitch, None, tilt_roll, False)
 
     def _update_gyro(self, w, p, now):
+        mp = getattr(w, "gyro", None)
+        if mp is not None:                        # echte gyro (MotionPlus)
+            self.gyro = list(mp)
+            self._prev = None
+            return
         pitch, yaw, roll, via_ir = self._angles(w, p)
         rates = [0.0, 0.0, 0.0]
         if self._prev and self._prev[3] == via_ir:
@@ -200,6 +206,10 @@ class Mapper:
                     d = (a - b + 180) % 360 - 180
                     rates[i] = _clamp(d / dt, -2000, 2000)
         self._prev = (pitch, yaw, roll, via_ir, now)
+        if not via_ir and self.cfg.get("tilt_as_yaw", True):
+            # zonder sensorbar en MotionPlus is links/rechts draaien niet te meten:
+            # zijwaarts kantelen (sturen) telt dan als links/rechts
+            rates[1] = -rates[2]
         k = 0.5                                   # glad maken (ruis van de meting)
         self.gyro = [k * g + (1 - k) * r for g, r in zip(self.gyro, rates)]
 
@@ -412,6 +422,11 @@ class SteamBridge:
                 if held != "–" or sent:
                     print(f"· Steam: speler {player} Wiimote [{held}] -> {sent:#x}", flush=True)
                 ext = getattr(w, "ext_type", None) or "geen"
+                if getattr(w, "gyro", None) is not None:
+                    g = w.gyro
+                    ext += f" (gyro {g[0]:+.0f}/{g[1]:+.0f}/{g[2]:+.0f} °/s)"
+                else:
+                    ext += (", gyro uit IR-pointer" if w.ir else ", gyro nagemaakt uit kanteling")
                 parts.append(f"speler {player}: {pad.sent} pakketjes, laatste seconde "
                              f"Wiimote [{held}] -> Steam {sent:#x}, extensie {ext}, "
                              f"Wiimote-data {time.time() - w.last_data:.1f}s geleden"
