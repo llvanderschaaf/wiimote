@@ -37,6 +37,7 @@ import socket
 import struct
 import threading
 import time
+import traceback
 
 from ir_pointer import FOV_H, IRPointer
 
@@ -125,6 +126,8 @@ class VirtualPad:
         self.alive = True
         self.rumble = 0                  # 0..255, van Steam/het spel
         self.rumbling = False
+        self.sent = 0                    # aantal verstuurde standen (diagnose)
+        self.last_buttons = 0
         self.led = None                  # (r, g, b)
         threading.Thread(target=self._read_feedback, daemon=True).start()
 
@@ -254,6 +257,19 @@ class Mapper:
                            *gyro, *accel)
 
 
+def buttons_only_packet(w):
+    """Noodpakketje: alleen Wiimote-knoppen en D-pad, verder alles in rust."""
+    buttons, dpad = 0, 0
+    for b in w.buttons:
+        if b in WIIMOTE_MAP:
+            buttons |= DS[WIIMOTE_MAP[b]]
+        elif b in DPAD:
+            dpad |= DPAD[b]
+    r2 = 255 if buttons & DS["r2"] else 0
+    return struct.pack(INPUT_FMT, 0, 0, 0, 0, buttons, dpad, 0, r2,
+                       0, 0, False, 0, 0, False, 0, 0, 0, 0, 0, -ACCEL_PER_G)
+
+
 class SteamBridge:
     """Houdt per verbonden Wiimote een virtuele DualSense in de lucht."""
 
@@ -267,7 +283,17 @@ class SteamBridge:
         self.status, self.problem = "uit", False
         self.running = True
         self._retry = 0.0
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._crash_logged = False
+        self.error = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            self._loop()
+        except Exception as e:  # noqa: BLE001
+            print("· Steam: brug gestopt door een fout:", flush=True)
+            traceback.print_exc()
+            self.status, self.problem = f"brug gestopt: {_short(e)} (zie hub-log.txt)", True
 
     # -- instellingen
     def load(self):
@@ -309,7 +335,19 @@ class SteamBridge:
             for player, (pad, mapper, w) in list(self.pads.items()):
                 if not pad.alive or not w.alive:
                     continue
-                pad.send(mapper.packet(w, now))
+                try:
+                    packet = mapper.packet(w, now)
+                except Exception as e:  # noqa: BLE001 – nooit de hele brug laten stoppen
+                    if not self._crash_logged:
+                        self._crash_logged = True
+                        print("· Steam: fout bij omzetten, alleen knoppen worden gestuurd:",
+                              flush=True)
+                        traceback.print_exc()
+                    self.error = _short(e)
+                    packet = buttons_only_packet(w)
+                pad.send(packet)
+                pad.sent += 1
+                pad.last_buttons = struct.unpack_from("<I", packet, 4)[0]
                 want = pad.rumble > 40
                 if want != pad.rumbling:         # alleen bij verandering vanuit Steam
                     pad.rumbling = want
@@ -343,7 +381,10 @@ class SteamBridge:
                     buses = _request(host, port, "bus/list").get("buses") or []
                     self.bus_id = buses[0] if buses else _request(host, port, "bus/create")["busId"]
                 for w in missing:
-                    self.pads[w.player] = (VirtualPad(host, port, self.bus_id), Mapper(self.cfg), w)
+                    pad = VirtualPad(host, port, self.bus_id)
+                    self.pads[w.player] = (pad, Mapper(self.cfg), w)
+                    print(f"· Steam: DualSense aangemaakt voor speler {w.player} "
+                          f"(bus {self.bus_id}, apparaat {pad.dev_id}, {host}:{port})", flush=True)
             except (OSError, ValueError, KeyError, ViiperError) as e:
                 self.bus_id = None
                 self._retry = time.monotonic() + 3
@@ -351,7 +392,16 @@ class SteamBridge:
                 return
         n = len(self.pads)
         if n:
-            self.status, self.problem = f"{n} DualSense actief via {host}", False
+            parts = []
+            for player, (pad, _, w) in sorted(self.pads.items()):
+                held = " ".join(sorted(w.buttons)) or "–"
+                parts.append(f"speler {player}: {pad.sent} pakketjes, Wiimote {held}, "
+                             f"naar Steam {pad.last_buttons:#x}"
+                             + ("" if pad.alive else " (verbinding weg)"))
+            self.status = f"{n} DualSense actief via {host}\n" + "\n".join(parts)
+            self.problem = bool(self.error)
+            if self.error:
+                self.status += f"\nfout: {self.error}" 
         else:
             self.status, self.problem = f"klaar ({host}); wacht op een Wiimote", False
 
