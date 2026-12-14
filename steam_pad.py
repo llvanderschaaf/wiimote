@@ -131,6 +131,8 @@ class VirtualPad:
         self.rumbling = False
         self.sent = 0                    # aantal verstuurde standen (diagnose)
         self.last_buttons = 0
+        self.seen_buttons = 0            # knoppen (+ dpad << 24) sinds vorige status
+        self.seen_wii = set()
         self.led = None                  # (r, g, b)
         threading.Thread(target=self._read_feedback, daemon=True).start()
 
@@ -353,6 +355,9 @@ class SteamBridge:
                 pad.send(packet)
                 pad.sent += 1
                 pad.last_buttons = struct.unpack_from("<I", packet, 4)[0]
+                # alles wat sinds de vorige statusregel ingedrukt was (diagnose)
+                pad.seen_buttons |= pad.last_buttons | (packet[8] << 24)
+                pad.seen_wii |= set(w.buttons)
                 want = pad.rumble > 40
                 if want != pad.rumbling:         # alleen bij verandering vanuit Steam
                     pad.rumbling = want
@@ -401,9 +406,15 @@ class SteamBridge:
         if n:
             parts = []
             for player, (pad, _, w) in sorted(self.pads.items()):
-                held = " ".join(sorted(w.buttons)) or "–"
-                parts.append(f"speler {player}: {pad.sent} pakketjes, Wiimote {held}, "
-                             f"naar Steam {pad.last_buttons:#x}"
+                held = " ".join(sorted(pad.seen_wii)) or "–"
+                sent = pad.seen_buttons
+                pad.seen_wii, pad.seen_buttons = set(), 0
+                if held != "–" or sent:
+                    print(f"· Steam: speler {player} Wiimote [{held}] -> {sent:#x}", flush=True)
+                ext = getattr(w, "ext_type", None) or "geen"
+                parts.append(f"speler {player}: {pad.sent} pakketjes, laatste seconde "
+                             f"Wiimote [{held}] -> Steam {sent:#x}, extensie {ext}, "
+                             f"Wiimote-data {time.time() - w.last_data:.1f}s geleden"
                              + ("" if pad.alive else " (verbinding weg)"))
             self.status = f"{n} DualSense actief via {host}\n" + "\n".join(parts)
             self.problem = bool(self.error)
