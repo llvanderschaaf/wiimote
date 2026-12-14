@@ -850,7 +850,7 @@ class Card:
             else:
                 self._cfg(dot, state="hidden")
 
-        ext = (EXT_NAMES.get(w.ext_type, "aangesloten") if w.extension
+        ext = (EXT_NAMES.get(w.ext_type, "aangesloten") if on and w.extension
                else "geen")
         self._cfg(self.ext, text=f"Extensie: {ext}" if on else "",
                      fill=DIM)
